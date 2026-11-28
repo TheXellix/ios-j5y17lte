@@ -18,6 +18,8 @@ static _Thread_local A5NativeBatchSession *nativeBatch;
  * advertises A5NativeCompactCapability (A5J5_NO_COMPACT=1 disables it; the
  * GPU benchmark toggles it to compare both transports). */
 int a5j5CompactDisabled=-1;
+_Atomic uint64_t a5j5Stats[A5J5StatCount];
+_Atomic uint64_t a5j5StatsSecond;
 static _Thread_local char nativeDrawLabel[160];
 void A5MaliSetNativeDrawLabel(const char *label){
  if(!label)label="";strlcpy(nativeDrawLabel,label,sizeof(nativeDrawLabel));
@@ -97,6 +99,7 @@ static kern_return_t a5NativeBatchFlush(void){
  uint64_t submitBegin=A5MaliWallUS();
  kern_return_t kr=s->call(s->context,A5NativeBatchSelector,wire,wireBytes,&r,&size);
  uint64_t submitElapsed=A5MaliElapsedUS(submitBegin,A5MaliWallUS());s->submitUS+=submitElapsed;
+ A5J5StatAdd(A5J5StatBatchUS,submitElapsed);A5J5StatAdd(A5J5StatBatches,1);
  /* j5y17lte speed work: wall time of every kernel batch and what it held. */
  {static unsigned reports;if(++reports<=1500){
   fprintf(stderr,"A5J5 batch time: us=%llu count=%u wire=%zu",(unsigned long long)submitElapsed,count,wireBytes);

@@ -1191,6 +1191,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
             [_condition lock];if(!_error)_error=failure;[_condition unlock];
         }
     }
+    A5J5StatTick();A5J5StatAdd(A5J5StatCommits,1);
     BOOL diagnose=diagnosticTake(&commitDiagnosticCount,64);
     if(diagnose)fprintf(stderr,"A5XELTE Metal commit: cb=%u phase=begin submit=%u first_error=%x render_encoders=%lu blit_encoders=%lu draw_calls=%lu queued_draws=%lu clear_commands=%lu blit_commands=%lu\n",
         _diagnosticID,submit,(unsigned)priorError,(unsigned long)_renderEncoders,(unsigned long)_blitEncoders,
@@ -1211,8 +1212,11 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
              * Shared source snapshots are also materialized by this backend.
              * Keep Scheduled callbacks/acceptance behind terminal execution
              * until both contracts have an explicit safe handoff. */
+            uint64_t execBegin=A5MaliWallUS();
             if(![_privateBuffer commitAndWait:&submissionError])
                 submissionError=submissionError?:metalError(kIOReturnError);
+            A5J5StatAdd(A5J5StatExecUS,A5MaliElapsedUS(execBegin,A5MaliWallUS()));
+            A5J5StatAdd(A5J5StatDraws,_drawCalls);
             if(traceTiming)executionAt=A5MaliWallUS();
         }
     }@catch(NSException *exception){
@@ -1303,8 +1307,10 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
     BOOL traceWait=diagnosticTake(&waitDiagnosticCount,64);
     [_condition lock];
     if(traceWait)fprintf(stderr,"A5XELTE Metal wait: cb=%u kind=scheduled phase=begin status=%lu\n",_diagnosticID,(unsigned long)_status);
+    uint64_t waitBegin=_status < MTLCommandBufferStatusScheduled?A5MaliWallUS():0;
     while (_status < MTLCommandBufferStatusScheduled)
         [_condition wait];
+    if(waitBegin){A5J5StatAdd(A5J5StatWaitUS,A5MaliElapsedUS(waitBegin,A5MaliWallUS()));A5J5StatAdd(A5J5StatWaits,1);}
     if(traceWait)fprintf(stderr,"A5XELTE Metal wait: cb=%u kind=scheduled phase=end status=%lu\n",_diagnosticID,(unsigned long)_status);
     [_condition unlock];
 }
@@ -1313,8 +1319,10 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
     BOOL traceWait=diagnosticTake(&waitDiagnosticCount,64);
     [_condition lock];
     if(traceWait)fprintf(stderr,"A5XELTE Metal wait: cb=%u kind=completed phase=begin status=%lu\n",_diagnosticID,(unsigned long)_status);
+    uint64_t waitBegin=_status < MTLCommandBufferStatusCompleted?A5MaliWallUS():0;
     while (_status < MTLCommandBufferStatusCompleted)
         [_condition wait];
+    if(waitBegin){A5J5StatAdd(A5J5StatWaitUS,A5MaliElapsedUS(waitBegin,A5MaliWallUS()));A5J5StatAdd(A5J5StatWaits,1);}
     if(traceWait)fprintf(stderr,"A5XELTE Metal wait: cb=%u kind=completed phase=end status=%lu\n",_diagnosticID,(unsigned long)_status);
     [_condition unlock];
 }
@@ -2354,7 +2362,10 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
     if(_noopPipeline){[self skipNoopDraw];return;}
     [_buffer noteDrawCall];
     if ([_pipeline isKindOfClass:[A5MaliCompiledPipeline class]]) {
-        if (_ended || vertexStart || ![self encodeCompiledDraw:primitiveType vertexCount:vertexCount]) {
+        uint64_t encodeBegin=A5MaliWallUS();
+        BOOL encoded=!_ended && !vertexStart && [self encodeCompiledDraw:primitiveType vertexCount:vertexCount];
+        A5J5StatAdd(A5J5StatEncodeUS,A5MaliElapsedUS(encodeBegin,A5MaliWallUS()));
+        if (!encoded) {
             static atomic_uint rejected;
             if(diagnosticTake(&rejected,48))fprintf(stderr,
                 "A5XELTE Metal draw rejected: cb=%u profile=%u indexed=0 reason=%s primitive=%lu start=%lu count=%lu\n",
@@ -2413,8 +2424,11 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
     }
     A5MaliBufferBinding *binding=[A5MaliBufferBinding bindingWithBuffer:indexBuffer
         offset:offset length:count*width device:_buffer.device error:NULL];
-    if(!binding || ![self encodeCompiledDraw:type vertexCount:0
-        indexBinding:binding indexCount:count indexSize:width]){
+    uint64_t encodeBegin=A5MaliWallUS();
+    BOOL encoded=binding && [self encodeCompiledDraw:type vertexCount:0
+        indexBinding:binding indexCount:count indexSize:width];
+    A5J5StatAdd(A5J5StatEncodeUS,A5MaliElapsedUS(encodeBegin,A5MaliWallUS()));
+    if(!encoded){
         [self logIndexedRejection:binding?"pipeline-or-resource-contract":"index-binding" primitive:type
             count:count indexType:indexType buffer:indexBuffer offset:offset];
         /* j5y17lte: skip this draw only; keep the rest of the frame. */
