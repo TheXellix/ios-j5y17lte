@@ -983,6 +983,13 @@ static void a5CompileDynamic(NSString *self,NSDictionary *request,NSDictionary *
     if(![selectedCapabilities isKindOfClass:NSMutableArray.class])
         fail(@"invalid baseline compiler capability list");
     [selectedCapabilities addObject:@"a5_ordered_tilebuffer_color0"];
+    /* j5y17lte: Midgard has native fp16 conversions; with shaderFloat16 the
+     * translator rounds a half by the device's conversion instead of exact
+     * integer/denormal emulation (3x fewer fragment instructions). Mirrored
+     * by tools/j5-precompile.py. */
+    capabilities[@"j5_float16"]=@{@"features":@{
+        @"VkPhysicalDeviceVulkan12Features":@{@"shaderFloat16":@YES}}};
+    [selectedCapabilities addObject:@"j5_float16"];
     NSString *deviceProfilePath=[work stringByAppendingPathComponent:@"ordered-color0-profile.json"];
     serviceCheckpoint("profile-write-sync-begin",key,stage);
     writeData(a5Canonical(deviceProfile),deviceProfilePath);

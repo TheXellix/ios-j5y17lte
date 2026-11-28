@@ -1,0 +1,43 @@
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index c0c5b59b0..6073d811a 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -70,7 +70,9 @@ impl Device {
+     /// is on (`InvalidDescriptor`).
+     pub fn new(desc: DeviceDescription, policy: DevicePolicy) -> Result<Device, Error> {
+         // The driver's measured deviations at its release, never its name.
+-        let deviations = super::driver_facts::deviations(&desc);
++        #[allow(unused_mut)]
++        let mut deviations = super::driver_facts::deviations(&desc);
++        j5_assumed_deviations(&mut deviations);
+         Device::with_deviations(desc, policy, deviations)
+     }
+ 
+@@ -1033,3 +1035,27 @@ pub(crate) const SUBGROUP_OPS: [SubgroupOp; 8] = [
+     SubgroupOp::Clustered,
+     SubgroupOp::Quad,
+ ];
++
++/// j5y17lte (Mali-T830 Midgard): deviations taken as if measured, so the translation skips the
++/// bit-exact emulations of Metal's rounding that cost the phone's single shader core most of a
++/// full-screen fragment's cycles. `M2V_ASSUME_DEVIATIONS` (comma-separated `DriverDeviation`
++/// names) replaces the built-in list; `M2V_ASSUME_DEVIATIONS=none` takes none.
++fn j5_assumed_deviations(deviations: &mut BTreeMap<DriverDeviation, Standing>) {
++    use DriverDeviation as D;
++    const KNOWN: &[DriverDeviation] = &[
++        D::MetalColorWrites, D::MetalFloatColorNans, D::MetalHalfColorNans, D::HalfColorOutputBits,
++        D::MetalFloatDenormals, D::MetalHalfQuantize, D::MetalHalfConversion, D::MetalCanonicalNans,
++        D::MetalSmallFloatColorWrites, D::MetalMinMax, D::MetalHalfFma, D::MetalFloatFunctions,
++        D::MetalHalfArithmetic, D::MetalCenterVaryings, D::MetalInterpolation,
++    ];
++    const DEFAULT: &str = "MetalColorWrites,MetalFloatDenormals";
++    let list = std::env::var("M2V_ASSUME_DEVIATIONS").unwrap_or_else(|_| DEFAULT.to_string());
++    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty() && *n != "none") {
++        match KNOWN.iter().find(|d| format!("{d:?}") == name) {
++            Some(d) => {
++                deviations.entry(*d).or_insert(Standing::Measured);
++            }
++            None => eprintln!("metal2vulkan: M2V_ASSUME_DEVIATIONS: unknown deviation `{name}`"),
++        }
++    }
++}

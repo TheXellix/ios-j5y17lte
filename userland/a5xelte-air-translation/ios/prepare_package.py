@@ -27,7 +27,9 @@ def verified_no_timeout_air(path, src):
             manifest.get('patch_sha256') != sha(src / 'metal2vulkan-no-timeout.patch') or
             manifest.get('timeout_policy') !=
             'default 20s; explicit --no-timeout selects Budget::with_deadline(None)' or
-            manifest.get('translation_algorithms_changed') is not False or
+            manifest.get('deviations_patch_sha256') != sha(src / 'metal2vulkan-j5-deviations.patch') or
+            manifest.get('translation_algorithms_changed') !=
+            'j5 assumed driver deviations (MetalColorWrites, MetalFloatDenormals)' or
             manifest.get('spirv_validation_changed') is not False):
         raise ValueError('translator provenance lacks the verified no-timeout patch')
     ios = manifest['artifacts']['ios']
@@ -44,6 +46,7 @@ def verified_no_timeout_air(path, src):
         raise ValueError('patched host CLI does not support --no-timeout')
     return {'ios_sha256': ios['sha256'], 'host_sha256': host['sha256'],
             'patch_sha256': manifest['patch_sha256'],
+            'deviations_patch_sha256': manifest['deviations_patch_sha256'],
             'source_revision': manifest['source_revision'],
             'no_timeout_cli_verified': True}
 

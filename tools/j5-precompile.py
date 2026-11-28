@@ -327,6 +327,9 @@ def compile_request(request, a, scaffold603, companions, profile_json, out):
                 'rasterizationOrderDepthAttachmentAccess': False,
                 'rasterizationOrderStencilAttachmentAccess': False}}}
         next(iter(profiles.values()))['capabilities'].append('a5_ordered_tilebuffer_color0')
+        # j5y17lte: native fp16 conversions (a5shader_requests.inc.m j5_float16).
+        caps['j5_float16'] = {'features': {'VkPhysicalDeviceVulkan12Features': {'shaderFloat16': True}}}
+        next(iter(profiles.values()))['capabilities'].append('j5_float16')
         device_profile = tmp / 'ordered-color0-profile.json'
         device_profile.write_bytes(json.dumps(profile, sort_keys=True, separators=(',', ':')).encode())
         constants = {}

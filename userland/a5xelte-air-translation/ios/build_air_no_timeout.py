@@ -41,6 +41,8 @@ def main():
     if capture(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']):
         raise RuntimeError('original tracked source must be clean')
     patch = HERE / 'metal2vulkan-no-timeout.patch'
+    # j5y17lte: Mali-T830 deviations taken as measured (device/derive.rs).
+    deviations = HERE / 'metal2vulkan-j5-deviations.patch'
     output.mkdir(parents=True, exist_ok=True)
     worktree = output / 'source'
     if worktree.exists():
@@ -48,8 +50,10 @@ def main():
     subprocess.run(['git', '-C', str(source), 'worktree', 'add', '--detach', str(worktree), PIN], check=True)
     subprocess.run(['git', '-C', str(worktree), 'apply', '--unidiff-zero', '--check', str(patch)], check=True)
     subprocess.run(['git', '-C', str(worktree), 'apply', '--unidiff-zero', str(patch)], check=True)
+    subprocess.run(['git', '-C', str(worktree), 'apply', '--check', str(deviations)], check=True)
+    subprocess.run(['git', '-C', str(worktree), 'apply', str(deviations)], check=True)
     changed = capture(['git', '-C', str(worktree), 'diff', '--name-only'])
-    if changed != 'crates/metal2vulkan/src/main.rs':
+    if sorted(changed.split()) != ['crates/metal2vulkan/src/device/derive.rs', 'crates/metal2vulkan/src/main.rs']:
         raise RuntimeError('patch changed unexpected files')
     shutil.copy2(source / 'Cargo.lock', worktree / 'Cargo.lock')
     env = dict(os.environ)
@@ -69,9 +73,10 @@ def main():
     common = [cargo, 'build', '--manifest-path', str(worktree / 'Cargo.toml'), '--offline', '--locked',
               '--release', '--package', 'metal2vulkan', '--features', 'cli', '--bin', 'metal2vulkan']
     manifest = {'source_revision': PIN, 'patch_sha256': sha(patch),
+                'deviations_patch_sha256': sha(deviations),
                 'cargo_lock_sha256': sha(worktree / 'Cargo.lock'),
                 'timeout_policy': 'default 20s; explicit --no-timeout selects Budget::with_deadline(None)',
-                'translation_algorithms_changed': False, 'spirv_validation_changed': False,
+                'translation_algorithms_changed': 'j5 assumed driver deviations (MetalColorWrites, MetalFloatDenormals)', 'spirv_validation_changed': False,
                 'profile': 'upstream baseline release profile; no optimization overrides',
                 'rustc': capture(['rustc', '-vV'], env=env), 'artifacts': {}}
     env['RUSTFLAGS'] = '-Dwarnings'
