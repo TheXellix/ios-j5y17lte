@@ -300,7 +300,11 @@ static BOOL fragmentABI(A5MaliDynamicShaderCacheEntry *e,BOOL *color,BOOL *fetch
          [g[@"input_attachments"] isEqual:@[@{@"color_index":@0,@"input_attachment_index":@0,@"format_class":@"Float"}]]):
         ![g[@"input_attachments"] count];
     *reason=@"fragment.ordered-attachment-and-side-effect-contract";
-    return [g[@"color_write_rules"] isEqual:@[@[@0,@8738]]]&&
+    /* j5y17lte: the translator takes MetalColorWrites for the T830 (the
+     * device's unorm conversion), so a fragment carries no color-write rule
+     * word; older publications carry the emulated 8-bit rule 0x2222. */
+    id rules=g[@"color_write_rules"];
+    return ([rules isEqual:@[@[@0,@8738]]]||[rules isEqual:@[]])&&
         ![g[@"writes_depth"] boolValue]&&![g[@"fragment_writes_memory"] boolValue]&&
         ![g[@"reads_position_depth"] boolValue]&&![g[@"snapshot_reads"] boolValue]&&
         attachment&&![g[@"storage_attachments"] count]&&
