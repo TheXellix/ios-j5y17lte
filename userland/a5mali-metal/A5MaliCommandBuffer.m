@@ -518,8 +518,10 @@ typedef NS_ENUM(uint32_t, A5MaliKind) {
         kern_return_t kr;
         if (operation.kind == A5MaliKindNative) {
             A5MaliBeginNativeSubmissionTracking();
+            uint64_t workBegin=A5MaliWallUS();
             kr = operation.nativeWork ? operation.nativeWork(client, &fence) :
                 kIOReturnBadArgument;
+            A5J5StatAdd(A5J5StatWorkUS,A5MaliElapsedUS(workBegin,A5MaliWallUS()));
             if(kr)terminal=!A5MaliNativeSubmissionMayBeActive();
             else if(A5MaliNativeBatchAccepted(client))terminal=YES; /* queued; CB end proves final fences */
             else if(!fence.fragmentFence||fence.fragmentFence<fence.tilerFence)kr=kIOReturnError;

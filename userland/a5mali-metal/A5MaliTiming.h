@@ -23,7 +23,9 @@ static inline int A5MaliTimingSample(unsigned serial)
 #include <stdio.h>
 #include <sys/resource.h>
 enum { A5J5StatCommits, A5J5StatDraws, A5J5StatExecUS, A5J5StatBatchUS, A5J5StatBatches,
-       A5J5StatWaitUS, A5J5StatWaits, A5J5StatEncodeUS, A5J5StatCount };
+       A5J5StatWaitUS, A5J5StatWaits, A5J5StatEncodeUS,
+       A5J5StatWorkUS, A5J5StatQueryUS, A5J5StatAllocUS, A5J5StatJobUS, A5J5StatSubmitUS, A5J5StatLabelUS,
+       A5J5StatCount };
 extern _Atomic uint64_t a5j5Stats[A5J5StatCount];
 extern _Atomic uint64_t a5j5StatsSecond;
 static inline void A5J5StatAdd(unsigned k,uint64_t v){ atomic_fetch_add_explicit(&a5j5Stats[k],v,memory_order_relaxed); }
@@ -44,5 +46,10 @@ static inline void A5J5StatTick(void)
             (unsigned long long)(v[3]/1000),(unsigned long long)v[4],(unsigned long long)(v[7]/1000),
             (unsigned long long)(v[5]/1000),(unsigned long long)v[6],
             (unsigned long long)(prevCPU&&cpu>=prevCPU?(cpu-prevCPU)/1000:0));
+    if(was&&v[A5J5StatCommits])
+        fprintf(stderr,"A5J5 stats draw-cpu: work_ms=%llu query_ms=%llu alloc_ms=%llu job_ms=%llu submit_ms=%llu label_ms=%llu\n",
+            (unsigned long long)(v[A5J5StatWorkUS]/1000),(unsigned long long)(v[A5J5StatQueryUS]/1000),
+            (unsigned long long)(v[A5J5StatAllocUS]/1000),(unsigned long long)(v[A5J5StatJobUS]/1000),
+            (unsigned long long)(v[A5J5StatSubmitUS]/1000),(unsigned long long)(v[A5J5StatLabelUS]/1000));
 }
 #endif

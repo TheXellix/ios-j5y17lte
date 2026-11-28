@@ -2230,7 +2230,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     tlsIndex=(int)bufferCount;query.buffers[bufferCount++]=tls;break;
                 }
             for(uint32_t pass=0;pass<profile->passCount;++pass){
+                uint64_t t0=A5MaliWallUS();
                 A5NativeQueryResult mapped={0};kern_return_t kr=A5MaliQueryNative(client,&query,&mapped);
+                A5J5StatAdd(A5J5StatQueryUS,A5MaliElapsedUS(t0,A5MaliWallUS()));
                 logNativePhase(diagnosticID,path?"path-query17":"misc-query17",profile->profileID,kr);if(kr)return kr;
                 command.draw.descriptorGPUVA=mapped.jobVA;command.passIndex=pass;
                 for(NSUInteger i=0;i<mappedImages.count;++i){
@@ -2290,7 +2292,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     if(!s.gpuVA||s.bytes<A5RuntimeTLSBytes)return kIOReturnNoResources;
                     command.draw.threadStorage=(A5RuntimeBuffer){s.gpuVA,s.bytes,0,NULL};
                 }
+                uint64_t t1=A5MaliWallUS();
                 NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
+                uint64_t t2=A5MaliWallUS();A5J5StatAdd(A5J5StatAllocUS,A5MaliElapsedUS(t1,t2));
                 int encoded;
                 if(path){
                     A5RuntimePathDraw pathDraw={.draw=command.draw,.passIndex=pass};
@@ -2299,6 +2303,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     memcpy(pathDraw.colorAttachments,command.colorAttachments,sizeof(pathDraw.colorAttachments));
                     encoded=A5MaliEncodeRuntimePathPass(&pathDraw,jobs.mutableBytes,jobs.length);
                 }else encoded=A5MaliEncodeRuntimeMiscPass(&command,jobs.mutableBytes,jobs.length);
+                A5J5StatAdd(A5J5StatJobUS,A5MaliElapsedUS(t2,A5MaliWallUS()));
                 logNativePhase(diagnosticID,path?"path-emitter":"misc-emitter",profile->passes[pass].passID,encoded);
                 if(encoded)return encoded==A5RuntimeUnsupported?kIOReturnUnsupported:kIOReturnBadArgument;
                 A5NativeSubmitRequest submit={.header={1,sizeof(submit),0,0},.jobBytes=A5RuntimeJobBytes,
@@ -2314,6 +2319,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     submit.reserved=A5NativeBoundsHint(A5MaliRuntimeMiscPositionOffset(&command.draw),command.draw.vertexCount);
                 memcpy(submit.surfaces,query.surfaces,sizeof(submit.surfaces));
                 memcpy(submit.buffers,query.buffers,sizeof(submit.buffers));
+                uint64_t t3=A5MaliWallUS();
                 {char label[160];const A5RuntimeImage *t=&command.colorAttachments[pass];
                  int n=snprintf(label,sizeof(label),"%s %ux%u f%u sc%ux%u v%u i%u",
                     profile->fragmentName?profile->fragmentName:"?",(unsigned)t->width,(unsigned)t->height,(unsigned)t->metalPixelFormat,
@@ -2326,7 +2332,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         (unsigned)x->metalPixelFormat,(unsigned)command.fragmentMips[k].levelCount,
                         (unsigned)sm->minFilter,(unsigned)sm->magFilter,(unsigned)sm->mipFilter,(unsigned)sm->maxAnisotropy);}
                  A5MaliSetNativeDrawLabel(label);}
+                uint64_t t4=A5MaliWallUS();A5J5StatAdd(A5J5StatLabelUS,A5MaliElapsedUS(t3,t4));
                 kr=A5MaliSubmitNative(client,&submit,jobs.bytes,fence);
+                A5J5StatAdd(A5J5StatSubmitUS,A5MaliElapsedUS(t4,A5MaliWallUS()));
                 logNativePhase(diagnosticID,path?"path-submit18":"misc-submit18",profile->passes[pass].passID,kr);if(kr)return kr;
             }
             return KERN_SUCCESS;
