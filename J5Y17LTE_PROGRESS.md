@@ -283,3 +283,10 @@ code must stay disabled (a5touch=0 a5touchprobe=0 a5keys=0, no a5gpu).
   64x64 3.58 -> 2.67 ms, 1024x1024 5.42 -> 4.87 ms. A5J5_NO_COMPACT=1 disables it.
 - Steady-state commit cost is still ~2.3 ms above the GPU time for tiny clears: next target is the
   userland commit path (encoder/queue/callback bookkeeping) and the kernel 256 KiB snapshot store.
+- Shaders (metal33 + PC precompile): metal2vulkan now takes the T830 deviations MetalColorWrites and
+  MetalFloatDenormals (ios/metal2vulkan-j5-deviations.patch) and the profile declares shaderFloat16
+  (j5_float16, phone and PC). All 79 stored requests: 197 KB -> 46 KB of Midgard code. The plugin accepts
+  fragments without the emulated 0x2222 color-write rule (b69 black screen: every pipeline rejected).
+  b70 (user: blur/colors perfect): CC/notification gradient 183 -> 68 ms max, narrow_blur 40 -> <5 ms,
+  avg batch 6.7 -> 4.7 ms. During interaction the GPU is busy only 22-49% of each second: the next
+  bottleneck is CPU-side (synchronous submit/wait per commit, CoreAnimation, provider encode).
