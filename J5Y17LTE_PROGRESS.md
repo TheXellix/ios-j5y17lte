@@ -275,3 +275,11 @@ code must stay disabled (a5touch=0 a5touchprobe=0 a5keys=0, no a5gpu).
 - L2_MMU_CONFIG (0xf0c) reads 0 on this GPU; j5l2mmufix=1 changes nothing (identical numbers).
 - BUG: a clear-only pass on an RGBA16Float (f115) target faults the fragment job (js_status 0x58
   DATA_INVALID_FAULT) → storage quarantined, every later commit fails e00002d8 until reboot.
+- Fixed (metal32): RGBA16Float clears. Two Mesa v5 discrepancies in runtime_fb_v5.h: RAW64 needs
+  color_buffer_allocation 2048 and the RAW64 tile-buffer internal format (35), not v4 "Raw Value".
+  bench3: 100/100 f115 clears complete, no js_status 0x58.
+- Compact Batch20 transport (xnu 0034 + provider): only nonzero 64-byte job ranges travel (clear: 512 B
+  instead of 256 KiB). Kernel ingress for a clear 0.4 ms total. Per commit (steady state, logs quiet):
+  64x64 3.58 -> 2.67 ms, 1024x1024 5.42 -> 4.87 ms. A5J5_NO_COMPACT=1 disables it.
+- Steady-state commit cost is still ~2.3 ms above the GPU time for tiny clears: next target is the
+  userland commit path (encoder/queue/callback bookkeeping) and the kernel 256 KiB snapshot store.
