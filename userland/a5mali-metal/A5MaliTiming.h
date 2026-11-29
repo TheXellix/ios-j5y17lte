@@ -25,6 +25,7 @@ static inline int A5MaliTimingSample(unsigned serial)
 enum { A5J5StatCommits, A5J5StatDraws, A5J5StatExecUS, A5J5StatBatchUS, A5J5StatBatches,
        A5J5StatWaitUS, A5J5StatWaits, A5J5StatEncodeUS,
        A5J5StatWorkUS, A5J5StatQueryUS, A5J5StatAllocUS, A5J5StatJobUS, A5J5StatSubmitUS, A5J5StatLabelUS,
+       A5J5StatPrepIndexUS, A5J5StatPrepImageUS, A5J5StatPrepBufferUS, A5J5StatPrepUploadUS,
        A5J5StatCount };
 extern _Atomic uint64_t a5j5Stats[A5J5StatCount];
 extern _Atomic uint64_t a5j5StatsSecond;
@@ -51,5 +52,9 @@ static inline void A5J5StatTick(void)
             (unsigned long long)(v[A5J5StatWorkUS]/1000),(unsigned long long)(v[A5J5StatQueryUS]/1000),
             (unsigned long long)(v[A5J5StatAllocUS]/1000),(unsigned long long)(v[A5J5StatJobUS]/1000),
             (unsigned long long)(v[A5J5StatSubmitUS]/1000),(unsigned long long)(v[A5J5StatLabelUS]/1000));
+    if(was&&v[A5J5StatCommits])
+        fprintf(stderr,"A5J5 stats draw-prep: index_ms=%llu image_ms=%llu buffer_ms=%llu upload_ms=%llu\n",
+            (unsigned long long)(v[A5J5StatPrepIndexUS]/1000),(unsigned long long)(v[A5J5StatPrepImageUS]/1000),
+            (unsigned long long)(v[A5J5StatPrepBufferUS]/1000),(unsigned long long)(v[A5J5StatPrepUploadUS]/1000));
 }
 #endif

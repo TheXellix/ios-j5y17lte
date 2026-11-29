@@ -1977,6 +1977,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
         (void)retainedPipeline;
         NSMutableArray<NSNumber *> *temporaryHandles=[NSMutableArray new];
         kern_return_t (^execute)(void)=^kern_return_t{
+            uint64_t p0=A5MaliWallUS();
             NSUInteger submittedVertexCount=count;
             __attribute__((objc_precise_lifetime)) NSMutableData *indices=nil;
             if(indexed){
@@ -2017,6 +2018,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 command.draw.indexBuffer=(A5RuntimeBuffer){0,(uint32_t)indices.length,0,indices.bytes};
                 command.draw.indexCount=(uint32_t)indexCount;command.draw.indexSize=(uint32_t)indexSize;
             }
+            uint64_t p1=A5MaliWallUS();A5J5StatAdd(A5J5StatPrepIndexUS,A5MaliElapsedUS(p0,p1));
             A5NativeQueryRequest query={.header={1,sizeof(query),0,0}};
             for(NSUInteger i=0;i<mappedImages.count;++i)query.surfaces[i]=mappedImages[i].privateSurface.resource.token;
             NSMutableArray<NSData *> *snapshots=[NSMutableArray new];
@@ -2070,6 +2072,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 surfaceReads&=~(1u<<i);
                 [snapshots addObject:bytes];
             }
+            uint64_t p2=A5MaliWallUS();A5J5StatAdd(A5J5StatPrepImageUS,A5MaliElapsedUS(p1,p2));
             for(NSUInteger stage=0;stage<2;++stage)
                 for(NSNumber *slot in windows[stage]){
                     A5MaliBufferBinding *binding=bindings[stage][slot];
@@ -2142,6 +2145,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     if(stage)command.draw.fragmentBuffers[slot.unsignedIntegerValue]=native;
                     else command.draw.vertexBuffers[slot.unsignedIntegerValue]=native;
                 }
+            uint64_t p3=A5MaliWallUS();A5J5StatAdd(A5J5StatPrepBufferUS,A5MaliElapsedUS(p2,p3));
             /* Physical staging BOs are assigned after every logical upload is
              * known. All snapshots retain their original binding identity. */
             if(uploads.count){
@@ -2219,6 +2223,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     diagnosticID,samplerSnapshots.values[0].normalizedCoordinates,samplerSnapshots.values[0].minFilter,
                     samplerSnapshots.values[0].magFilter,samplerSnapshots.values[0].mipFilter);
             }
+            A5J5StatAdd(A5J5StatPrepUploadUS,A5MaliElapsedUS(p3,A5MaliWallUS()));
             /* j5y17lte: stages that spill registers (large QuartzCore blurs)
              * get the client's shared TLS buffer as one more native buffer. */
             int tlsIndex=-1;
