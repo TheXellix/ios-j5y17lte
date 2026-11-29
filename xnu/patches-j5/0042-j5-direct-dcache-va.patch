@@ -1,0 +1,159 @@
+diff --git a/iokit/Kernel/arm/A5XELTEDcache.h b/iokit/Kernel/arm/A5XELTEDcache.h
+new file mode 100644
+index 0000000..8ee43a7
+--- /dev/null
++++ b/iokit/Kernel/arm/A5XELTEDcache.h
+@@ -0,0 +1,30 @@
++/* j5y17lte j5dcva: IOMemoryDescriptor::performOperation maps every physical
++ * page through a CPU copy window (~6 us per call, dozens of calls per draw).
++ * An IOBufferMemoryDescriptor has a contiguous cacheable kernel mapping, so
++ * clean (store) or clean+invalidate (flush) it by VA to the point of
++ * coherency (64-byte lines on the Cortex-A53). j5dcva=0 restores
++ * performOperation. */
++#pragma once
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++static inline IOReturn
++a5_dcache_op(IOBufferMemoryDescriptor *md, IOOptionBits op, IOByteCount offset, IOByteCount length)
++{
++    static int direct = -1;
++    if (direct < 0) { int v = 1; (void)PE_parse_boot_argn("j5dcva", &v, sizeof(v)); direct = v == 1; }
++    const IOByteCount size = md->getLength();
++    void *bytes = md->getBytesNoCopy();
++    if (!direct || !bytes || offset > size || length > size - offset ||
++        (op != kIOMemoryIncoherentIOStore && op != kIOMemoryIncoherentIOFlush))
++        return md->performOperation(op, offset, length);
++    if (!length) return kIOReturnSuccess;
++    uintptr_t a = (reinterpret_cast<uintptr_t>(bytes) + offset) & ~(uintptr_t)63;
++    const uintptr_t e = reinterpret_cast<uintptr_t>(bytes) + offset + length;
++    __asm__ volatile("dsb sy" ::: "memory");
++    if (op == kIOMemoryIncoherentIOStore)
++        for (; a < e; a += 64) __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
++    else
++        for (; a < e; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++    __asm__ volatile("dsb sy" ::: "memory");
++    return kIOReturnSuccess;
++}
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+index 2d28a80..7f71f08 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+@@ -12,6 +12,7 @@
+ #include <IOKit/IOLib.h>
+ #include <kern/clock.h>
+ #include "A5XELTEGPUPoll.h"
++#include "A5XELTEDcache.h"
+ #include <pexpert/pexpert.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -639,6 +640,13 @@ a5g3d_as1_rect(const A5G3DAS1Rect &rect)
+     return encoded;
+ }
+ 
++
++static inline IOReturn
++a5g3d_as1_jobs_op(A5G3DAS1Context *ctx, IOOptionBits op, uint32_t offset, uint32_t length)
++{
++    return a5_dcache_op(ctx->jobs, op, offset, length);
++}
++
+ /* The caller holds the AS1 lease lock and the global GPU staging token.
+  * Neither the descriptor BO nor an imported surface may be freed after START
+  * until this function proves a terminal fence and an idle job slot.
+@@ -688,7 +696,7 @@ a5g3d_as1_run_job(A5G3DAS1Context *ctx, vm_offset_t gpu,
+     /* The native continuation has no intervening CPU writes. Its GPU-written
+      * varyings/heap remain GPU-owned; never clean stale CPU aliases over them.
+      * A new draw still overwrites and stores the complete immutable snapshot. */
+-    if (!nativeContinuation && !ctx->slotStored && ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,
++    if (!nativeContinuation && !ctx->slotStored && a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOStore,
+         ctx->jobBase, kAS1JobBytes) != kIOReturnSuccess)
+         return kAS1SubmitIOError;
+     const uint64_t storeEnd=mach_absolute_time();
+@@ -753,11 +761,11 @@ a5g3d_as1_run_job(A5G3DAS1Context *ctx, vm_offset_t gpu,
+         const uint32_t headers[] = {jobOffset, linkedJobOffset, extraJobOffset};
+         for (unsigned i=0;i<3;i++) {
+             if ((i==1 && !linkedJobOffset) || headers[i]==UINT32_MAX) continue;
+-            if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,
++            if (a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOFlush,
+                 ctx->jobBase+headers[i],32) != kIOReturnSuccess) return kAS1SubmitIOError;
+             flushedBytes+=32;
+         }
+-    } else if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,
++    } else if (a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOFlush,
+         ctx->jobBase, kAS1JobBytes) != kIOReturnSuccess) return kAS1SubmitIOError;
+     __sync_synchronize();
+     const uint32_t header = *reinterpret_cast<const uint32_t *>(
+@@ -924,7 +932,7 @@ a5g3d_as1_submit(A5G3DAS1Context *ctx,
+         if (completion)
+             completion->tilerFence = tilerFence;
+         if (status == kAS1SubmitCompleted &&
+-            ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,
++            a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOFlush,
+                 0, kAS1JobBytes) != kIOReturnSuccess)
+             status = kAS1SubmitIOError;
+     }
+diff --git a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+index e2f72b9..2044c92 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+@@ -13,6 +13,7 @@ static_assert(kA5GPUClientMaxResources==kA5GPULogicalSurfaceCapacity,"logical ta
+ #include "A5XELTEGPUResources.h"
+ #include "A5XELTEGPUTransfer.h"
+ #include "A5XELTEGPUAS1.h"
++#include "A5XELTEDcache.h"
+ #include "SweetSurface.h"
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+diff --git a/iokit/Kernel/arm/A5XELTENativeClient.inc b/iokit/Kernel/arm/A5XELTENativeClient.inc
+index 63acad2..a51978a 100644
+--- a/iokit/Kernel/arm/A5XELTENativeClient.inc
++++ b/iokit/Kernel/arm/A5XELTENativeClient.inc
+@@ -200,7 +200,7 @@ IOReturn A5XELTEGPUUserClient::nativeBulkWrite(IOExternalMethodArguments *args)
+     if (!fClosed && entry.buffer && entry.generation==static_cast<uint32_t>(r.handle>>32) &&
+         (entry.usage&kA5GPUClientWrite) && r.offset<=entry.bytes && r.length<=entry.bytes-r.offset) {
+         kr=entry.buffer->writeBytes(r.offset,copy+sizeof(r),r.length)==r.length ?
+-            entry.buffer->performOperation(kIOMemoryIncoherentIOStore,r.offset,r.length) : kIOReturnIOError;
++            a5_dcache_op(entry.buffer,kIOMemoryIncoherentIOStore,r.offset,r.length) : kIOReturnIOError;
+     }
+     IOLockUnlock(fLock);IOFreeData(copy,bytes);return kr;
+ }
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index ec09e22..60f7b49 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -50,7 +50,7 @@ static bool a5g3d_as1_native_rect(A5G3DAS1Context *ctx,const A5NativeSubmitReque
+     t[0]=bx0;t[1]=by0;t[2]=bx1;t[3]=by1;
+     if (!r.reserved) return true;
+     const uint32_t count=(r.reserved>>12)&2047u,offset=(r.reserved&4095u)<<6;
+-    if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,ctx->jobBase+offset,count*16u)!=kIOReturnSuccess)
++    if (a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOFlush,ctx->jobBase+offset,count*16u)!=kIOReturnSuccess)
+         return false;
+     /* No FPU in -mkernel code: floor() of each IEEE-754 binary32 by bits. */
+     const uint32_t *p=reinterpret_cast<const uint32_t *>(job+offset);
+@@ -94,7 +94,7 @@ static bool a5g3d_as1_native_apply(A5G3DAS1Context *ctx,const A5NativeSubmitRequ
+     payload[0]=(w0&~0x0fff0fffu)|(uint32_t)t[0]|((uint32_t)t[1]<<16);
+     payload[1]=(w1&~0x0fff0fffu)|(uint32_t)t[2]|((uint32_t)t[3]<<16);
+     __sync_synchronize();
+-    return ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,
++    return a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOStore,
+         ctx->jobBase+r.fragmentOffset+32,8)==kIOReturnSuccess;
+ }
+ static bool a5g3d_as1_native_shrink(A5G3DAS1Context *ctx,const A5NativeSubmitRequest &r)
+@@ -159,7 +159,7 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+                 const uint32_t o=sets[k][i].offset,n=sets[k][i].length;
+                 if (o>=r.jobBytes || n>r.jobBytes-o) { ok=false; break; }
+                 memcpy(slot+o,input+o,n);
+-                if (ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,ctx->jobBase+o,n)!=kIOReturnSuccess) return kAS1SubmitIOError;
++                if (a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOStore,ctx->jobBase+o,n)!=kIOReturnSuccess) return kAS1SubmitIOError;
+             }
+             if (ok) {
+                 uint64_t fb=0,pl=0; const uint64_t base=kAS1JobVA+ctx->jobBase;
+@@ -168,7 +168,7 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+                 if (fb>=base && fb+128<=base+r.jobBytes) memcpy(&pl,slot+(fb-base)+64,8);
+                 if (pl>=base && pl+8<=base+r.jobBytes) {
+                     memset(slot+(pl-base),0,8);
+-                    if (ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,ctx->jobBase+(uint32_t)(pl-base),8)!=kIOReturnSuccess) return kAS1SubmitIOError;
++                    if (a5g3d_as1_jobs_op(ctx,kIOMemoryIncoherentIOStore,ctx->jobBase+(uint32_t)(pl-base),8)!=kIOReturnSuccess) return kAS1SubmitIOError;
+                 }
+                 ctx->slotStored=true;
+             }
