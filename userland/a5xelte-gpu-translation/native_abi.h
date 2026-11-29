@@ -18,7 +18,10 @@ enum { A5NativeQuerySelector=17, A5NativeSubmitSelector=18,
         * resolves only tokens that are already mapped and never maps or
         * evicts (no PTE or epoch change); otherwise kIOReturnNotReady. A
         * pending batch stays valid across such a query. */
-       A5NativeStableQueryCapability=512, A5NativeQueryStable=1 };
+       A5NativeStableQueryCapability=512, A5NativeQueryStable=1,
+       /* j5y17lte: Batch20 results carry each job's GPU time in
+        * SubmitResult.reserved (A5NativeJobTiming). */
+       A5NativeTimingCapability=1024 };
 typedef struct { uint32_t version,size,reserved0,reserved1; } A5NativeHeader;
 typedef struct {
     A5NativeHeader header;
@@ -134,6 +137,12 @@ static inline int A5NativeCheckJobChain(const uint8_t *p,uint32_t bytes,uint64_t
  * record are zero. The kernel expands it into the full snapshot before the
  * unchanged validation, so the job topology contract is identical. */
 typedef struct { uint32_t offset,length; } A5NativeRange;
+/* Fragment microseconds (20 bits, saturating) << 12 | vertex+tiler time in
+ * 8-microsecond units (12 bits, saturating). */
+static inline uint32_t A5NativeJobTiming(uint32_t tilerUS,uint32_t fragmentUS)
+{ uint32_t t=tilerUS/8u; return ((fragmentUS>0xfffffu?0xfffffu:fragmentUS)<<12)|(t>0xfffu?0xfffu:t); }
+static inline uint32_t A5NativeJobFragmentUS(uint32_t timing){ return timing>>12; }
+static inline uint32_t A5NativeJobTilerUS(uint32_t timing){ return (timing&0xfffu)*8u; }
 static inline uint32_t A5NativeCompactRecordWord(const uint8_t *p,uint32_t o)
 { return (uint32_t)p[o]|((uint32_t)p[o+1]<<8)|((uint32_t)p[o+2]<<16)|((uint32_t)p[o+3]<<24); }
 /* Validate and expand into job (A5NativeJobBytes, all zero). Records the

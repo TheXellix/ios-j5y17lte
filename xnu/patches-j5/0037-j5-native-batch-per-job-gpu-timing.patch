@@ -1,0 +1,84 @@
+j5y17lte: Batch20 results carry per-job tiler/fragment GPU time (A5NativeTimingCapability)
+
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.h b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+index 92257c8..1b0ae74 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.h
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+@@ -60,6 +60,7 @@ struct A5G3DAS1Completion {
+     uint32_t gpuIRQ;
+     uint32_t headerStatus;
+     uint32_t linkedHeaderStatus;
++    uint32_t timing; /* j5y17lte: A5NativeJobTiming() of the last native job */
+ };
+ /* Typed bounded BGRA operations only. The kernel owns descriptors, shader, GPU VAs,
+  * resource mappings and all job/fence lifetime decisions. */
+diff --git a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+index 4703163..16009b8 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+@@ -361,7 +361,7 @@ A5XELTEGPUUserClient::query(IOExternalMethodArguments *args)
+         (a5g3d_as1_native_available() ? ((1u<<16)|(1u<<17)|(1u<<18)|(1u<<19)) : 0);
+     result.gpuCommandsSupported = 15 |
+         (a5g3d_as1_read_surf_available() ? 16 : 0) |
+-        (a5g3d_as1_native_available() ? (A5NativeCapability|A5NativeBatchCapability|A5NativeBoundsCapability|A5NativeCompactCapability|A5NativeStableQueryCapability) : 0);
++        (a5g3d_as1_native_available() ? (A5NativeCapability|A5NativeBatchCapability|A5NativeBoundsCapability|A5NativeCompactCapability|A5NativeStableQueryCapability|A5NativeTimingCapability) : 0);
+     memcpy(args->structureOutput, &result, sizeof(result));
+     args->structureOutputSize = sizeof(result);
+     return kIOReturnSuccess;
+diff --git a/iokit/Kernel/arm/A5XELTENativeABI.h b/iokit/Kernel/arm/A5XELTENativeABI.h
+index fc9ebcd..316b224 100644
+--- a/iokit/Kernel/arm/A5XELTENativeABI.h
++++ b/iokit/Kernel/arm/A5XELTENativeABI.h
+@@ -18,7 +18,10 @@ enum { A5NativeQuerySelector=17, A5NativeSubmitSelector=18,
+         * resolves only tokens that are already mapped and never maps or
+         * evicts (no PTE or epoch change); otherwise kIOReturnNotReady. A
+         * pending batch stays valid across such a query. */
+-       A5NativeStableQueryCapability=512, A5NativeQueryStable=1 };
++       A5NativeStableQueryCapability=512, A5NativeQueryStable=1,
++       /* j5y17lte: Batch20 results carry each job's GPU time in
++        * SubmitResult.reserved (A5NativeJobTiming). */
++       A5NativeTimingCapability=1024 };
+ typedef struct { uint32_t version,size,reserved0,reserved1; } A5NativeHeader;
+ typedef struct {
+     A5NativeHeader header;
+@@ -134,6 +137,12 @@ static inline int A5NativeCheckJobChain(const uint8_t *p,uint32_t bytes,uint64_t
+  * record are zero. The kernel expands it into the full snapshot before the
+  * unchanged validation, so the job topology contract is identical. */
+ typedef struct { uint32_t offset,length; } A5NativeRange;
++/* Fragment microseconds (20 bits, saturating) << 12 | vertex+tiler time in
++ * 8-microsecond units (12 bits, saturating). */
++static inline uint32_t A5NativeJobTiming(uint32_t tilerUS,uint32_t fragmentUS)
++{ uint32_t t=tilerUS/8u; return ((fragmentUS>0xfffffu?0xfffffu:fragmentUS)<<12)|(t>0xfffu?0xfffu:t); }
++static inline uint32_t A5NativeJobFragmentUS(uint32_t timing){ return timing>>12; }
++static inline uint32_t A5NativeJobTilerUS(uint32_t timing){ return (timing&0xfffu)*8u; }
+ static inline uint32_t A5NativeCompactRecordWord(const uint8_t *p,uint32_t o)
+ { return (uint32_t)p[o]|((uint32_t)p[o+1]<<8)|((uint32_t)p[o+2]<<16)|((uint32_t)p[o+3]<<24); }
+ /* Validate and expand into job (A5NativeJobBytes, all zero). Records the
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index cbb60b4..6e0904e 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -147,10 +147,15 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+         chain==1?A5NativePreloadOffset:UINT32_MAX,true,false);
+     if (status==kAS1SubmitCompleted && !clear && !a5g3d_as1_native_shrink(ctx,r))
+         status=kAS1SubmitIOError;
++    const uint64_t tilerEnd=mach_absolute_time();
+     if (status==kAS1SubmitCompleted)
+         status=a5g3d_as1_run_job(ctx,gpu,0,r.fragmentOffset,out,
+             &out->fragmentFence,&started,0,200000,UINT32_MAX,true,!clear);
+     const uint64_t jobsEnd=mach_absolute_time();
++    {uint64_t tilerNS=0,fragmentNS=0;
++     absolutetime_to_nanoseconds(tilerEnd-admissionEnd,&tilerNS);
++     absolutetime_to_nanoseconds(jobsEnd-tilerEnd,&fragmentNS);
++     out->timing=A5NativeJobTiming((uint32_t)(tilerNS/1000),(uint32_t)(fragmentNS/1000));}
+     if (status==kAS1SubmitCompleted && flushOutput)
+         for (uint32_t i=0;i<kAS1Slots;i++)
+             if ((writes&(1u<<i)) && ctx->surface[i]->memory->performOperation(
+@@ -234,6 +239,7 @@ void a5g3d_as1_submit_native_batch(A5G3DAS1Context*ctx,const uint8_t*items,
+    i?0:(reads|writes),i?0:buffers,false);
+   out->items[i].header={1,sizeof(A5NativeSubmitResult),0,0};out->items[i].status=status;
+   out->items[i].tilerFence=completion.tilerFence;out->items[i].fragmentFence=completion.fragmentFence;
++  out->items[i].reserved=completion.timing; /* A5NativeTimingCapability */
+   out->status=status;if(status!=kAS1SubmitCompleted)break;
+   doneWrites|=itemWrites;++out->completedCount;
+  }

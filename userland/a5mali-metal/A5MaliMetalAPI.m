@@ -2076,7 +2076,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                  * more than the same draw with a BGRA8 texture). A small one-level
                  * half LUT is resampled to BGRA8 on the CPU (values clamp to
                  * [0,1]; the shaders dither). A5J5_NO_F16_LUT=1 keeps it. */
-                static int f16LutOff=-1;if(f16LutOff<0)f16LutOff=getenv("A5J5_NO_F16_LUT")!=NULL;
+                static int f16LutOff=-1;if(f16LutOff<0)f16LutOff=getenv("A5J5_F16_LUT")==NULL; /* opt-in: b75 showed no gain */
                 if(!f16LutOff&&image.pixelFormat==MTLPixelFormatRGBA16Float&&image.mipmapLevelCount==1){
                     A5MaliTextureLevelLayout l={0};
                     if([image getLevelLayout:&l level:0]&&l.width&&l.height&&(uint64_t)l.width*l.height<=4096&&
@@ -2362,8 +2362,10 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 memcpy(submit.buffers,query.buffers,sizeof(submit.buffers));
                 uint64_t t3=A5MaliWallUS();
                 {char label[160];const A5RuntimeImage *t=&command.colorAttachments[pass];
-                 int n=snprintf(label,sizeof(label),"%s %ux%u f%u sc%ux%u v%u i%u",
-                    profile->fragmentName?profile->fragmentName:"?",(unsigned)t->width,(unsigned)t->height,(unsigned)t->metalPixelFormat,
+                 int n=snprintf(label,sizeof(label),"%s fs%u/r%u %ux%u f%u sc%ux%u v%u i%u",
+                    profile->fragmentName?profile->fragmentName:"?",
+                    (unsigned)profile->passes[pass].fragment.byteCount,(unsigned)profile->passes[pass].fragment.workRegisters,
+                    (unsigned)t->width,(unsigned)t->height,(unsigned)t->metalPixelFormat,
                     (unsigned)command.draw.scissorWidth,(unsigned)command.draw.scissorHeight,
                     (unsigned)command.draw.vertexCount,(unsigned)command.draw.indexCount);
                  /* First sampled texture: size, format, mips, filters, anisotropy. */

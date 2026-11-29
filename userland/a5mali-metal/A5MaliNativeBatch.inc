@@ -117,9 +117,14 @@ static kern_return_t a5NativeBatchFlush(void){
  for(unsigned i=0;i<r.completedCount;i++){
   A5NativeSubmitRequest q;memcpy(&q,s->packet+sizeof(h)+i*(sizeof(q)+A5NativeJobBytes),sizeof(q));
   A5NativeSubmitResult *v=&r.items[i];
-  if(v->header.version!=1||v->header.size!=sizeof(*v)||v->header.reserved0||v->header.reserved1||v->status||v->reserved||!v->fragmentFence||v->fragmentFence<=previous||(q.profileID==0?v->tilerFence!=0:(!v->tilerFence||v->tilerFence<=previous||v->fragmentFence<=v->tilerFence)))return s->error=kIOReturnIOError;
+  if(v->header.version!=1||v->header.size!=sizeof(*v)||v->header.reserved0||v->header.reserved1||v->status||(v->reserved&&!(s->client->gpuCommandsSupported&A5NativeTimingCapability))||!v->fragmentFence||v->fragmentFence<=previous||(q.profileID==0?v->tilerFence!=0:(!v->tilerFence||v->tilerFence<=previous||v->fragmentFence<=v->tilerFence)))return s->error=kIOReturnIOError;
   s->last=(A5MaliFence){v->tilerFence,v->fragmentFence};previous=v->fragmentFence;
  }
+ /* j5y17lte: per-draw GPU time (A5NativeTimingCapability), bounded log. */
+ if(s->client->gpuCommandsSupported&A5NativeTimingCapability){static unsigned drawReports;
+  for(unsigned i=0;i<r.completedCount&&drawReports<6000;i++,drawReports++)
+   fprintf(stderr,"A5J5 draw gpu: frag_us=%u tiler_us=%u [%s]\n",A5NativeJobFragmentUS(r.items[i].reserved),
+    A5NativeJobTilerUS(r.items[i].reserved),s->labels[i][0]?s->labels[i]:"?");}
  if(r.status){if(r.status==1||r.status==2)submissionMayBeActive=0;return s->error=r.status==1?kIOReturnBadArgument:r.status==2?kIOReturnBusy:r.status==4?kIOReturnTimeout:kIOReturnIOError;}
  submissionMayBeActive=0;return KERN_SUCCESS;
 }
