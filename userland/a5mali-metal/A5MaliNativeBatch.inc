@@ -14,6 +14,14 @@ typedef struct {
  char labels[A5NativeBatchMax][160];
  /* Merged passes: role/key of the last appended item, open group. */
  unsigned lastRole,groupLeader,groupCount;A5MaliNativePassKey lastKey;
+ /* j5y17lte: asynchronous Batch20 (A5J5_NO_ASYNC=1 disables). The kernel
+  * serializes every native call on the client lock, so the CPU keeps
+  * encoding the next draws while the GPU runs this batch; the plugin only
+  * joins before reusing the wire buffer, and at the end of the commit. */
+ uint8_t *compact2;unsigned wireIndex;
+ struct {int active;dispatch_semaphore_t done;unsigned count;const uint8_t *wire;size_t wireBytes;
+  A5NativeBatchResult r;size_t size;kern_return_t kr;uint64_t begin,elapsed;
+  A5NativeSubmitRequest heads[A5NativeBatchMax];char labels[A5NativeBatchMax][160];} fly;
 } A5NativeBatchSession;
 static _Thread_local A5NativeBatchSession *nativeBatch;
 /* j5y17lte: send only the nonzero ranges of each 256 KiB job when the kernel
@@ -76,52 +84,29 @@ static kern_return_t a5NativeArenaUpload(A5NativeBatchSession*s){
  }
  return KERN_SUCCESS;
 }
-static kern_return_t a5NativeBatchFlush(void){
- A5NativeBatchSession*s=nativeBatch;if(!s||!s->count)return s?s->error:KERN_SUCCESS;
- unsigned count=s->count;s->count=0;s->lastRole=0;s->groupCount=0;
- size_t bytes=sizeof(A5NativeBatchRequest)+count*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes);
- A5NativeBatchRequest h={{1,(uint32_t)bytes,0,0},count,0};memcpy(s->packet,&h,sizeof(h));
- if(a5j5CompactDisabled<0)a5j5CompactDisabled=getenv("A5J5_NO_COMPACT")!=NULL;
- const uint8_t *wire=s->packet;size_t wireBytes=bytes;
- if(s->compact&&!a5j5CompactDisabled&&(s->client->gpuCommandsSupported&A5NativeCompactCapability)){
-  size_t at=sizeof(h);
-  for(unsigned i=0;i<count;i++){
-   const uint8_t *item=s->packet+sizeof(h)+i*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes);
-   A5NativeSubmitRequest q;memcpy(&q,item,sizeof(q));
-   uint32_t n=A5NativeCompactEncode(item+sizeof(q),s->compact+at+sizeof(q),A5NativeJobBytes);
-   if(n){q.jobBytes=n;}else{memcpy(s->compact+at+sizeof(q),item+sizeof(q),A5NativeJobBytes);n=A5NativeJobBytes;}
-   memcpy(s->compact+at,&q,sizeof(q));at+=sizeof(q)+n;
-  }
-  A5NativeBatchRequest c={{1,(uint32_t)at,0,0},count,0};memcpy(s->compact,&c,sizeof(c));
-  wire=s->compact;wireBytes=at;
- }
- /* All staged writes target fresh, disjoint arena slices. They are CPU-only
-  * mutations until this point; no pending GPU job was started on failure. */
- uint64_t uploadBegin=A5MaliWallUS();
- kern_return_t upload=a5NativeArenaUpload(s);s->uploadUS+=A5MaliElapsedUS(uploadBegin,A5MaliWallUS());
- if(upload){fprintf(stderr,"A5J5 batch upload failed: kr=%x count=%u\n",(unsigned)upload,count);return s->error=upload;}
- A5NativeBatchResult r={0};size_t size=sizeof(r);submissionMayBeActive=1;
- uint64_t submitBegin=A5MaliWallUS();
- kern_return_t kr=s->call(s->context,A5NativeBatchSelector,wire,wireBytes,&r,&size);
- uint64_t submitElapsed=A5MaliElapsedUS(submitBegin,A5MaliWallUS());s->submitUS+=submitElapsed;
+/* Validate and record a finished Batch20 (heads/labels of its items). */
+static kern_return_t a5NativeBatchComplete(A5NativeBatchSession*s,unsigned count,const A5NativeSubmitRequest*heads,
+ char labels[][160],kern_return_t kr,const A5NativeBatchResult*rp,size_t size,uint64_t submitElapsed,size_t wireBytes){
+ const A5NativeBatchResult r=*rp;
+ s->submitUS+=submitElapsed;
  A5J5StatAdd(A5J5StatBatchUS,submitElapsed);A5J5StatAdd(A5J5StatBatches,1);
  /* j5y17lte speed work: wall time of every kernel batch and what it held. */
  {static unsigned reports;if(++reports<=1500){
   fprintf(stderr,"A5J5 batch time: us=%llu count=%u wire=%zu",(unsigned long long)submitElapsed,count,wireBytes);
-  for(unsigned i=0;i<count;i++)fprintf(stderr," [%s]",s->labels[i][0]?s->labels[i]:"?");
+  for(unsigned i=0;i<count;i++)fprintf(stderr," [%s]",labels[i][0]?labels[i]:"?");
   fprintf(stderr,"\n");}}
  if(kr||r.status){
   fprintf(stderr,"A5J5 batch failed: kr=%x status=%u count=%u completed=%u",(unsigned)kr,r.status,count,r.completedCount);
-  for(unsigned i=0;i<count;i++){A5NativeSubmitRequest q;memcpy(&q,s->packet+sizeof(h)+i*(sizeof(q)+A5NativeJobBytes),sizeof(q));
-   fprintf(stderr," [%u profile=%u reads=%x writes=%x buffers=%x epoch=%u]",i,q.profileID,q.readSurfaces,q.writeSurfaces,q.readBuffers,q.mappingEpoch);}
+  for(unsigned i=0;i<count;i++){const A5NativeSubmitRequest*q=heads+i;
+   fprintf(stderr," [%u profile=%u reads=%x writes=%x buffers=%x epoch=%u]",i,q->profileID,q->readSurfaces,q->writeSurfaces,q->readBuffers,q->mappingEpoch);}
   fprintf(stderr,"\n");
  }
  if(kr){if(kr==kIOReturnNotReady||kr==kIOReturnNotFound||kr==kIOReturnNoResources||kr==kIOReturnBadArgument)submissionMayBeActive=0;return s->error=kr;}
  if(size!=sizeof(r)||r.header.version!=1||r.header.size!=sizeof(r)||r.header.reserved0||r.header.reserved1||r.count!=count||r.reserved||r.completedCount>count||r.status>5||(!r.status&&r.completedCount!=count)||(r.status&&r.completedCount==count))return s->error=kIOReturnIOError;
  uint64_t previous=s->last.fragmentFence,previousTiler=s->last.tilerFence;
  for(unsigned i=0;i<r.completedCount;i++){
-  A5NativeSubmitRequest q;memcpy(&q,s->packet+sizeof(h)+i*(sizeof(q)+A5NativeJobBytes),sizeof(q));
-  A5NativeSubmitResult *v=&r.items[i];
+  const A5NativeSubmitRequest q=heads[i];
+  const A5NativeSubmitResult *v=&r.items[i];
   /* j5y17lte: the draws of one merged pass share its fragment fence. */
   const int grouped=q.header.reserved0!=0;
   if(v->header.version!=1||v->header.size!=sizeof(*v)||v->header.reserved0||v->header.reserved1||v->status||(v->reserved&&!(s->client->gpuCommandsSupported&A5NativeTimingCapability))||!v->fragmentFence||
@@ -134,9 +119,74 @@ static kern_return_t a5NativeBatchFlush(void){
  if(s->client->gpuCommandsSupported&A5NativeTimingCapability){static unsigned drawReports;
   for(unsigned i=0;i<r.completedCount&&drawReports<6000;i++,drawReports++)
    fprintf(stderr,"A5J5 draw gpu: frag_us=%u tiler_us=%u [%s]\n",A5NativeJobFragmentUS(r.items[i].reserved),
-    A5NativeJobTilerUS(r.items[i].reserved),s->labels[i][0]?s->labels[i]:"?");}
+    A5NativeJobTilerUS(r.items[i].reserved),labels[i][0]?labels[i]:"?");}
  if(r.status){if(r.status==1||r.status==2)submissionMayBeActive=0;return s->error=r.status==1?kIOReturnBadArgument:r.status==2?kIOReturnBusy:r.status==4?kIOReturnTimeout:kIOReturnIOError;}
  submissionMayBeActive=0;return KERN_SUCCESS;
+}
+static void a5NativeBatchWorker(void*context){
+ A5NativeBatchSession*s=context;
+ s->fly.size=sizeof(s->fly.r);
+ s->fly.kr=s->call(s->context,A5NativeBatchSelector,s->fly.wire,s->fly.wireBytes,&s->fly.r,&s->fly.size);
+ s->fly.elapsed=A5MaliElapsedUS(s->fly.begin,A5MaliWallUS());
+ dispatch_semaphore_signal(s->fly.done);
+}
+/* Wait for the batch in flight, then validate it. */
+static kern_return_t a5NativeBatchJoin(A5NativeBatchSession*s){
+ if(!s||!s->fly.active)return s?s->error:KERN_SUCCESS;
+ dispatch_semaphore_wait(s->fly.done,DISPATCH_TIME_FOREVER);s->fly.active=0;
+ kern_return_t kr=a5NativeBatchComplete(s,s->fly.count,s->fly.heads,s->fly.labels,s->fly.kr,&s->fly.r,s->fly.size,s->fly.elapsed,s->fly.wireBytes);
+ return kr?kr:s->error;
+}
+static dispatch_queue_t a5NativeBatchQueue(void){
+ static dispatch_queue_t q;static dispatch_once_t once;
+ dispatch_once(&once,^{q=dispatch_queue_create("a5j5.native-batch",DISPATCH_QUEUE_SERIAL);});
+ return q;
+}
+static kern_return_t a5NativeBatchFlush(void){
+ A5NativeBatchSession*s=nativeBatch;if(!s)return KERN_SUCCESS;
+ kern_return_t joined=a5NativeBatchJoin(s);if(joined)return joined;
+ if(!s->count)return s->error;
+ unsigned count=s->count;s->count=0;s->lastRole=0;s->groupCount=0;
+ size_t bytes=sizeof(A5NativeBatchRequest)+count*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes);
+ A5NativeBatchRequest h={{1,(uint32_t)bytes,0,0},count,0};memcpy(s->packet,&h,sizeof(h));
+ if(a5j5CompactDisabled<0)a5j5CompactDisabled=getenv("A5J5_NO_COMPACT")!=NULL;
+ const uint8_t *wire=s->packet;size_t wireBytes=bytes;
+ uint8_t *compact=s->wireIndex&&s->compact2?s->compact2:s->compact;
+ if(compact&&!a5j5CompactDisabled&&(s->client->gpuCommandsSupported&A5NativeCompactCapability)){
+  size_t at=sizeof(h);
+  for(unsigned i=0;i<count;i++){
+   const uint8_t *item=s->packet+sizeof(h)+i*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes);
+   A5NativeSubmitRequest q;memcpy(&q,item,sizeof(q));
+   uint32_t n=A5NativeCompactEncode(item+sizeof(q),compact+at+sizeof(q),A5NativeJobBytes);
+   if(n){q.jobBytes=n;}else{memcpy(compact+at+sizeof(q),item+sizeof(q),A5NativeJobBytes);n=A5NativeJobBytes;}
+   memcpy(compact+at,&q,sizeof(q));at+=sizeof(q)+n;
+  }
+  A5NativeBatchRequest c={{1,(uint32_t)at,0,0},count,0};memcpy(compact,&c,sizeof(c));
+  wire=compact;wireBytes=at;
+ }
+ A5NativeSubmitRequest heads[A5NativeBatchMax];
+ for(unsigned i=0;i<count;i++)memcpy(&heads[i],s->packet+sizeof(h)+i*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes),sizeof(heads[i]));
+ /* All staged writes target fresh, disjoint arena slices. They are CPU-only
+  * mutations until this point; no pending GPU job was started on failure. */
+ uint64_t uploadBegin=A5MaliWallUS();
+ kern_return_t upload=a5NativeArenaUpload(s);s->uploadUS+=A5MaliElapsedUS(uploadBegin,A5MaliWallUS());
+ if(upload){fprintf(stderr,"A5J5 batch upload failed: kr=%x count=%u\n",(unsigned)upload,count);return s->error=upload;}
+ submissionMayBeActive=1;
+ static int asyncOff=-1;if(asyncOff<0)asyncOff=getenv("A5J5_NO_ASYNC")!=NULL;
+ /* Asynchronous only when the wire is a compact buffer of its own (the
+  * staging packet is reused by the next draws right away). */
+ if(!asyncOff&&wire!=s->packet&&s->compact2){
+  if(!s->fly.done)s->fly.done=dispatch_semaphore_create(0);
+  s->fly.count=count;s->fly.wire=wire;s->fly.wireBytes=wireBytes;s->fly.begin=A5MaliWallUS();
+  memcpy(s->fly.heads,heads,sizeof(heads[0])*count);memcpy(s->fly.labels,s->labels,sizeof(s->labels[0])*count);
+  s->fly.active=1;s->wireIndex^=1u;
+  dispatch_async_f(a5NativeBatchQueue(),s,a5NativeBatchWorker);
+  return KERN_SUCCESS;
+ }
+ A5NativeBatchResult r={0};size_t size=sizeof(r);
+ uint64_t submitBegin=A5MaliWallUS();
+ kern_return_t kr=s->call(s->context,A5NativeBatchSelector,wire,wireBytes,&r,&size);
+ return a5NativeBatchComplete(s,count,heads,s->labels,kr,&r,size,A5MaliElapsedUS(submitBegin,A5MaliWallUS()),wireBytes);
 }
 /* Reorder/subset a previously validated mapping without touching the kernel
  * mapping epoch. Unknown tokens still flush before Query17 can change PTEs.
@@ -182,7 +232,7 @@ static kern_return_t a5NativeBatchTransport(void *context,uint32_t selector,cons
   }
  }
  if(s->count){if(selector==A5NativeQuerySelector)++s->queryBarriers;else ++s->mutationBarriers;}
- kern_return_t kr=a5NativeBatchFlush();if(kr)return kr;s->queryValid=0;
+ kern_return_t kr=a5NativeBatchFlush();if(!kr)kr=a5NativeBatchJoin(s);if(kr)return kr;s->queryValid=0;
  size_t outputCapacity=size?*size:0;
  uint64_t transportBegin=A5MaliWallUS();
  kr=s->call(s->context,selector,in,bytes,out,size);
@@ -210,6 +260,7 @@ kern_return_t A5MaliBeginNativeBatch(A5MaliClient*c){
  A5NativeBatchSession*s=calloc(1,sizeof(*s));if(!s)return kIOReturnNoMemory;
  s->packet=malloc(sizeof(A5NativeBatchRequest)+A5NativeBatchMax*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes));
  s->compact=malloc(sizeof(A5NativeBatchRequest)+A5NativeBatchMax*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes));
+ s->compact2=malloc(sizeof(A5NativeBatchRequest)+A5NativeBatchMax*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes));
  if(!s->packet){free(s->compact);free(s);return kIOReturnNoMemory;}
  if(c->nativeUploadPool){
   A5NativeUploadPool*p=c->nativeUploadPool;memcpy(s->arenas,p->arenas,sizeof(s->arenas));
@@ -266,6 +317,7 @@ static void a5NativeArenaQuarantine(A5NativeBatchSession*s,uint64_t handle){
 static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadArena*a){
  if(!a->handle)return KERN_SUCCESS;
  struct {A5MaliHeader header;uint64_t handle;} request={{1,sizeof(request),0,0},a->handle};
+ {kern_return_t joined=a5NativeBatchJoin(s);if(joined){a5NativeArenaQuarantine(s,a->handle);return joined;}}
  size_t size=0;kern_return_t kr=s->call(s->context,9,&request,sizeof(request),NULL,&size);
  if(!kr&&size)kr=kIOReturnIOError;
  if(kr){a5NativeArenaQuarantine(s,a->handle);return kr;}
@@ -322,6 +374,10 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
  if(f)memset(f,0,sizeof(*f));A5NativeBatchSession*s=nativeBatch;if(!s)return KERN_SUCCESS;
  if(s->client!=c)return kIOReturnBadArgument;
  kern_return_t kr=commit?a5NativeBatchFlush():s->error;
+ /* The commit's last batch may still be in flight: its fences are terminal
+  * only once it returned. An aborted session joins too (never free a wire
+  * buffer the kernel may still be reading). */
+ {kern_return_t joined=a5NativeBatchJoin(s);if(!kr)kr=joined;}
  A5NativeUploadPool*pool=(c->nativeUploadReuse&&commit&&!kr&&!submissionMayBeActive)?calloc(1,sizeof(*pool)):NULL;
  unsigned kept=0;
  for(unsigned i=0;i<4;i++){
@@ -351,5 +407,6 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   "A5XELTE Metal native grouping: queries_cached=%u stable_queries=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",
   s->queryHits,s->stableQueries,s->queryBarriers,s->mutationBarriers,s->mappingBarriers,s->capacityFlushes,(unsigned)kr,(unsigned long long)s->queryUS,(unsigned long long)s->transportUS,
   (unsigned long long)s->uploadUS,(unsigned long long)s->submitUS);}
- if(f)*f=s->last;c->call=s->call;c->context=s->context;nativeBatch=NULL;free(s->packet);free(s->compact);free(s);return kr;
+ if(f)*f=s->last;c->call=s->call;c->context=s->context;nativeBatch=NULL;free(s->packet);free(s->compact);free(s->compact2);
+ if(s->fly.done)dispatch_release(s->fly.done);free(s);return kr;
 }
