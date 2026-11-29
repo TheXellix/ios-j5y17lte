@@ -1,0 +1,160 @@
+j5y17lte: j5slotfast=1 copies and cache-stores only the changed job ranges per slot; zeroes the polygon list head like Panfrost
+
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+index 3ea3aae..2d28a80 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+@@ -131,6 +131,13 @@ struct A5G3DAS1Context {
+     uint64_t nextFence;
+     uint64_t completedFence;
+     uint32_t jobBase; /* j5y17lte: byte offset of the current job slot */
++    /* j5y17lte j5slotfast: per job slot, the CPU-written ranges of the last
++     * item copied there (slotKnown false: contents unknown, copy it whole),
++     * and whether the current item's slot was already cache-stored. */
++    bool slotKnown[kAS1JobSlots];
++    uint32_t slotRangeCount[kAS1JobSlots];
++    A5NativeRange slotRanges[kAS1JobSlots][A5NativeCompactMaxRanges];
++    bool slotStored;
+     bool installed;
+     bool poisoned;
+ };
+@@ -681,7 +688,7 @@ a5g3d_as1_run_job(A5G3DAS1Context *ctx, vm_offset_t gpu,
+     /* The native continuation has no intervening CPU writes. Its GPU-written
+      * varyings/heap remain GPU-owned; never clean stale CPU aliases over them.
+      * A new draw still overwrites and stores the complete immutable snapshot. */
+-    if (!nativeContinuation && ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,
++    if (!nativeContinuation && !ctx->slotStored && ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,
+         ctx->jobBase, kAS1JobBytes) != kIOReturnSuccess)
+         return kAS1SubmitIOError;
+     const uint64_t storeEnd=mach_absolute_time();
+@@ -803,7 +810,7 @@ a5g3d_as1_submit(A5G3DAS1Context *ctx,
+     const bool samples = request.operation == kAS1CopyBGRA ||
+         request.operation == kAS1DrawTexturedQuadBGRA ||
+         request.operation == kAS1ReadSurfBGRA;
+-    if (ctx) ctx->jobBase = 0; /* typed jobs use job slot 0 */
++    if (ctx) { ctx->jobBase = 0; ctx->slotKnown[0] = false; ctx->slotStored = false; } /* typed jobs use job slot 0 */
+     if (!ctx || request.destinationSlot >= kAS1Slots ||
+         (request.operation != kAS1ClearBGRA && !samples) ||
+         (samples &&
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.h b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+index d68eb8f..3bed90b 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.h
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+@@ -75,7 +75,9 @@ A5G3DAS1SubmitStatus a5g3d_as1_submit_native(A5G3DAS1Context *,
+     const A5NativeSubmitRequest &,const uint8_t *,uint32_t,uint32_t,uint32_t,
+     A5G3DAS1Completion *);
+ /* role: A5NativePassRole (0 = own pass, 1 = merged-pass leader, 2 = follower). */
+-struct A5NativePhysicalUse {uint32_t reads,writes,buffers,role;};
++/* ranges/rangeCount: the item's CPU-written ranges (compact transport);
++ * rangeCount UINT32_MAX when the whole job was sent (j5slotfast). */
++struct A5NativePhysicalUse {uint32_t reads,writes,buffers,role;const A5NativeRange *ranges;uint32_t rangeCount;};
+ /* j5y17lte: boot-arg j5passmerge=1 enables merged render passes. */
+ bool a5g3d_as1_pass_enabled();
+ void a5g3d_as1_submit_native_batch(A5G3DAS1Context *,const uint8_t *,const A5NativePhysicalUse *,unsigned,
+diff --git a/iokit/Kernel/arm/A5XELTENativeClient.inc b/iokit/Kernel/arm/A5XELTENativeClient.inc
+index 65cc155..63acad2 100644
+--- a/iokit/Kernel/arm/A5XELTENativeClient.inc
++++ b/iokit/Kernel/arm/A5XELTENativeClient.inc
+@@ -227,6 +227,8 @@ IOReturn A5XELTEGPUUserClient::nativeBatch(IOExternalMethodArguments*args){
+   for(unsigned i=0;i<A5NativeBatchMax;i++){fExpandFull[i]=true;fExpandRangeCount[i]=0;}
+  }
+  uint8_t*copy=fExpand;memcpy(copy,&header,sizeof(header));
++ const A5NativeRange*itemRanges[A5NativeBatchMax]={};uint32_t itemRangeCount[A5NativeBatchMax];
++ for(unsigned k=0;k<A5NativeBatchMax;k++)itemRangeCount[k]=UINT32_MAX;
+  uint64_t at=sizeof(header);unsigned compactItems=0;
+  for(unsigned i=0;i<header.count&&!kr;i++){
+   A5NativeSubmitRequest r;
+@@ -236,6 +238,7 @@ IOReturn A5XELTEGPUUserClient::nativeBatch(IOExternalMethodArguments*args){
+   if(r.jobBytes>bytes-at){kr=kIOReturnBadArgument;break;}
+   if(r.jobBytes==A5NativeJobBytes){
+    memcpy(job,input+at,A5NativeJobBytes);fExpandFull[i]=true;fExpandRangeCount[i]=0;
++   itemRanges[i]=nullptr;itemRangeCount[i]=UINT32_MAX;
+   }else{
+    if(fExpandFull[i])memset(job,0,A5NativeJobBytes);
+    else for(uint32_t k=0;k<fExpandRangeCount[i];k++)memset(job+fExpandRanges[i][k].offset,0,fExpandRanges[i][k].length);
+@@ -243,6 +246,7 @@ IOReturn A5XELTEGPUUserClient::nativeBatch(IOExternalMethodArguments*args){
+    if(A5NativeCompactExpand(input+at,r.jobBytes,job,fExpandRanges[i],&fExpandRangeCount[i])){
+     fExpandFull[i]=true;kr=kIOReturnBadArgument;break;
+    }
++   itemRanges[i]=fExpandRanges[i];itemRangeCount[i]=fExpandRangeCount[i];
+    ++compactItems;
+   }
+   at+=r.jobBytes;r.jobBytes=A5NativeJobBytes;
+@@ -268,7 +272,7 @@ IOReturn A5XELTEGPUUserClient::nativeBatch(IOExternalMethodArguments*args){
+   uint32_t reads=0,writes=0,buffers=0;
+   kr=r.mappingEpoch!=fMappingEpoch?kIOReturnNotReady:nativeTokensLocked(r.surfaces,r.buffers,nullptr,r.readSurfaces,r.writeSurfaces,r.readBuffers,&reads,&writes,&buffers);
+   if(kr)break;allReads|=reads;allWrites|=writes;allBuffers|=buffers;
+-  uses[i]={reads,writes,buffers,role};
++  uses[i]={reads,writes,buffers,role,itemRanges[i],itemRangeCount[i]};
+  }
+  const uint64_t validateEnd=mach_absolute_time();
+  if(!kr)a5g3d_as1_submit_native_batch(fAS1,copy+sizeof(header),uses,header.count,allReads,allWrites,allBuffers,&out);
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index a702961..c9b308d 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -113,7 +113,8 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+     const A5NativeSubmitRequest &r,const uint8_t *input,
+     uint32_t reads,uint32_t writes,uint32_t buffers,
+     A5G3DAS1Completion *out,uint32_t cleanImages,uint32_t cleanBuffers,bool flushOutput,
+-    uint32_t jobSlot=0,unsigned mode=kAS1NativeFull,int *rect=nullptr)
++    uint32_t jobSlot=0,unsigned mode=kAS1NativeFull,int *rect=nullptr,
++    const A5NativeRange *ranges=nullptr,uint32_t rangeCount=UINT32_MAX)
+ {
+     if (out) bzero(out,sizeof(*out));
+     if (!ctx || jobSlot>=kAS1JobSlots || mode>kAS1NativeFragment || (mode==kAS1NativeTiler && !rect))
+@@ -140,8 +141,42 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+      * Inputs remain retained in the caller's resource table for this whole call.
+      */
+     const uint64_t copyBegin=mach_absolute_time();
+-    if (mode!=kAS1NativeFragment)
+-        memcpy(static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase,input,r.jobBytes);
++    ctx->slotStored=false;
++    if (mode!=kAS1NativeFragment) {
++        uint8_t *slot=static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase;
++        static int fast=-1;
++        if (fast<0) { int v=0; fast=PE_parse_boot_argn("j5slotfast",&v,sizeof(v)) && v==1; }
++        /* j5y17lte j5slotfast: the item is all zero outside its ranges, so
++         * the slot only needs the previous item's ranges (re-zeroed from the
++         * input) and its own ranges. GPU-written planes need no reset; the
++         * polygon list head is zeroed like Panfrost's WRITE_VALUE job. */
++        bool ok=fast && ranges && rangeCount<=A5NativeCompactMaxRanges && ctx->slotKnown[jobSlot];
++        if (ok) {
++            const uint32_t lists[2]={ctx->slotRangeCount[jobSlot],rangeCount};
++            const A5NativeRange *sets[2]={ctx->slotRanges[jobSlot],ranges};
++            for (unsigned k=0;k<2&&ok;k++) for (uint32_t i=0;i<lists[k];i++) {
++                const uint32_t o=sets[k][i].offset,n=sets[k][i].length;
++                if (o>=r.jobBytes || n>r.jobBytes-o) { ok=false; break; }
++                memcpy(slot+o,input+o,n);
++                if (ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,ctx->jobBase+o,n)!=kIOReturnSuccess) return kAS1SubmitIOError;
++            }
++            if (ok) {
++                uint64_t fb=0,pl=0; const uint64_t base=kAS1JobVA+ctx->jobBase;
++                if (r.fragmentOffset+48<=r.jobBytes) memcpy(&fb,slot+r.fragmentOffset+40,8);
++                fb&=~63ULL;
++                if (fb>=base && fb+128<=base+r.jobBytes) memcpy(&pl,slot+(fb-base)+64,8);
++                if (pl>=base && pl+8<=base+r.jobBytes) {
++                    memset(slot+(pl-base),0,8);
++                    if (ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,ctx->jobBase+(uint32_t)(pl-base),8)!=kIOReturnSuccess) return kAS1SubmitIOError;
++                }
++                ctx->slotStored=true;
++            }
++        }
++        if (!ok) memcpy(slot,input,r.jobBytes);
++        ctx->slotKnown[jobSlot]=ranges && rangeCount<=A5NativeCompactMaxRanges;
++        ctx->slotRangeCount[jobSlot]=ctx->slotKnown[jobSlot]?rangeCount:0;
++        if (ctx->slotKnown[jobSlot]) memcpy(ctx->slotRanges[jobSlot],ranges,sizeof(A5NativeRange)*rangeCount);
++    }
+     const uint64_t copyEnd=mach_absolute_time();
+     for (uint32_t i=0;i<kAS1Slots&&mode!=kAS1NativeFragment;i++) {
+         if ((cleanImages&(1u<<i)) &&
+@@ -311,7 +346,8 @@ void a5g3d_as1_submit_native_batch(A5G3DAS1Context*ctx,const uint8_t*items,
+   A5G3DAS1Completion completion={};int rect[4]={0,0,0,0};
+   A5G3DAS1SubmitStatus status=a5g3d_as1_submit_native_locked(ctx,r,
+    items+i*(sizeof(r)+A5NativeJobBytes)+sizeof(r),itemReads,itemWrites,itemBuffers,&completion,
+-   i?0:(reads|writes),i?0:buffers,false,passes?i:0,role?kAS1NativeTiler:kAS1NativeFull,role?rect:nullptr);
++   i?0:(reads|writes),i?0:buffers,false,passes?i:0,role?kAS1NativeTiler:kAS1NativeFull,role?rect:nullptr,
++   uses[i].ranges,uses[i].rangeCount);
+   out->items[i].header={1,sizeof(A5NativeSubmitResult),0,0};out->items[i].status=status;
+   out->items[i].tilerFence=completion.tilerFence;out->items[i].fragmentFence=completion.fragmentFence;
+   out->items[i].reserved=completion.timing; /* A5NativeTimingCapability */

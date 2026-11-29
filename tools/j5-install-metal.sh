@@ -101,6 +101,22 @@ cache = plistlib.loads(open(sys.argv[1], 'rb').read())
 job = plistlib.loads(open(sys.argv[2], 'rb').read())
 jobs = cache['LaunchDaemons']
 jobs['/System/Library/LaunchDaemons/com.orhunnx.a5shader-compile.plist'] = job
+# J5_TRIM_DAEMONS=1: drop boot-time (RunAtLoad/KeepAlive) services that have
+# nothing to serve on this phone (Apple Watch pairing, Health, Home, Siri,
+# software update), so they do not compete with SpringBoard for the A53s.
+import os
+if os.environ.get('J5_TRIM_DAEMONS') == '1':
+    trim = ['com.apple.appconduitd', 'com.apple.assistantd', 'com.apple.brook.brookcompaniond',
+            'com.apple.bulletindistributord', 'com.apple.healthd', 'com.apple.homed',
+            'com.apple.magicswitchd.companion', 'com.apple.mobile.softwareupdated',
+            'com.apple.nanomediaremotelinkagent', 'com.apple.nanophone.server',
+            'com.apple.nanoprefsyncd', 'com.apple.nanoregistryd', 'com.apple.nptocompaniond',
+            'com.apple.pairedsyncd', 'com.apple.remotemediaservicesd',
+            'com.apple.softwareupdateservicesd']
+    dropped = [k for k in list(jobs) if k.rsplit('/', 1)[-1][:-6] in trim]
+    for k in dropped:
+        del jobs[k]
+    print('trimmed %d boot daemons' % len(dropped))
 bb = jobs.get('/System/Library/LaunchDaemons/com.apple.backboardd.plist')
 if not bb or bb.get('Label') != 'com.apple.backboardd':
     raise SystemExit('backboardd job not found in the launchd cache')
