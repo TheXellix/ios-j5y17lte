@@ -2029,6 +2029,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
             NSMutableArray<NSDictionary *> *uploads=[NSMutableArray new];
             NSMutableDictionary<NSNumber *,NSNumber *> *imageBuffers=[NSMutableDictionary new];
             NSMutableDictionary<NSNumber *,NSNumber *> *imageOffsets=[NSMutableDictionary new];
+            /* j5y17lte: small RGBA16Float buffer textures (QuartzCore gradient
+             * LUTs, 256x1) converted to BGRA8 here; value: the BGRA8 row bytes. */
+            NSMutableDictionary<NSNumber *,NSNumber *> *lut8Rows=[NSMutableDictionary new];
             NSMutableArray<NSMutableDictionary *> *bufferOffsets=[NSMutableArray arrayWithObjects:
                 [NSMutableDictionary new],[NSMutableDictionary new],nil];
             uint32_t surfaceReads=readImages;
@@ -2066,6 +2069,31 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         fprintf(stderr,"A5XELTE Metal input image: cb=%u profile=%u width=%u height=%u row=%u pixels=%llu rgb_nonzero=%llu alpha_nonzero=%llu\n",
                             diagnosticID,profile->profileID,l.width,l.height,l.rowBytes,(unsigned long long)l.width*l.height,
                             (unsigned long long)nonblack,(unsigned long long)alpha);
+                    }
+                }
+                /* j5y17lte: sampling an RGBA16Float texture costs the T830 most of
+                 * a full-screen gradient (b72: 69 ms of a 217 ms commit, ~55 ms
+                 * more than the same draw with a BGRA8 texture). A small one-level
+                 * half LUT is resampled to BGRA8 on the CPU (values clamp to
+                 * [0,1]; the shaders dither). A5J5_NO_F16_LUT=1 keeps it. */
+                static int f16LutOff=-1;if(f16LutOff<0)f16LutOff=getenv("A5J5_NO_F16_LUT")!=NULL;
+                if(!f16LutOff&&image.pixelFormat==MTLPixelFormatRGBA16Float&&image.mipmapLevelCount==1){
+                    A5MaliTextureLevelLayout l={0};
+                    if([image getLevelLayout:&l level:0]&&l.width&&l.height&&(uint64_t)l.width*l.height<=4096&&
+                       l.rowBytes>=(uint64_t)l.width*8&&l.byteOffset<=bytes.length&&
+                       (uint64_t)l.rowBytes*l.height<=bytes.length-l.byteOffset){
+                        uint32_t row8=((uint32_t)l.width*4u+15u)&~15u;
+                        NSMutableData *converted=[NSMutableData dataWithLength:MAX((NSUInteger)64,(NSUInteger)row8*l.height)];
+                        const uint8_t *src=(const uint8_t *)bytes.bytes+l.byteOffset;uint8_t *dst=converted.mutableBytes;
+                        for(uint32_t y=0;y<l.height;y++)for(uint32_t x=0;x<l.width;x++){
+                            __fp16 h[4];memcpy(h,src+(size_t)y*l.rowBytes+(size_t)x*8,8);
+                            uint8_t *o=dst+(size_t)y*row8+(size_t)x*4;
+                            const unsigned order[4]={2,1,0,3}; /* BGRA */
+                            for(unsigned c=0;c<4;c++){float v=(float)h[order[c]];
+                                v=v>0.f?(v<1.f?v:1.f):0.f; /* NaN -> 0 */
+                                o[c]=(uint8_t)(v*255.f+0.5f);}
+                        }
+                        bytes=converted;lut8Rows[@(i)]=@(row8);
                     }
                 }
                 [uploads addObject:@{@"data":bytes,@"image":@(i)}];
@@ -2250,6 +2278,13 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         if(offset>s.bytes||s.gpuVA>UINT64_MAX-offset)return kIOReturnBadArgument;
                         s.gpuVA+=offset;s.bytes-=offset;
                         A5MaliTextureLevelLayout l={0};
+                        NSNumber *row8=lut8Rows[@(i)];
+                        if(row8){
+                            if(![t getLevelLayout:&l level:0] || !(s.usage&A5MaliRead) || !s.gpuVA ||
+                               (uint64_t)row8.unsignedIntValue*l.height>s.bytes)return kIOReturnBadArgument;
+                            image=(A5RuntimeImage){s.gpuVA,row8.unsignedIntValue*l.height,l.width,l.height,
+                                row8.unsignedIntValue,(uint32_t)MTLPixelFormatBGRA8Unorm};
+                        }else{
                         if(![t getLevelLayout:&l level:0] || !l.width || !l.height || !l.byteLength ||
                             !(s.usage&A5MaliRead) || !s.gpuVA ||
                             l.byteOffset!=t.bufferOffset || l.rowBytes!=t.bufferBytesPerRow ||
@@ -2261,6 +2296,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                             s.gpuVA+l.byteOffset>UINT64_MAX-l.byteLength)return kIOReturnBadArgument;
                         image=(A5RuntimeImage){s.gpuVA+l.byteOffset,l.byteLength,l.width,l.height,
                             l.rowBytes,(uint32_t)t.pixelFormat};
+                        }
                     }else if(!query.surfaces[i]||!A5MaliRuntimeImageForTexture(t,0,t.privateSurface,&s,
                         (readImages&(1u<<i))?A5MaliRead:(A5MaliRead|A5MaliWrite),&image))return kIOReturnBadArgument;
                     unsigned slot=imageSlots[i].unsignedIntValue;
