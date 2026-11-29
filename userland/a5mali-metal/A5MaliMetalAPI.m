@@ -97,10 +97,15 @@ long a5j5BootArg(const char *name,long fallback)
  * zeroes all of it first and A5MaliSubmitNative copies it into the batch
  * packet, so a fresh calloc per draw only cost 64 page faults and an munmap
  * (bE: ~0.85 ms of encode per draw). */
+/* Whether the scratch handed out by the last a5j5JobScratch() call on this
+ * thread was all zero (re-zeroed by a compacting batched submit). */
+static _Thread_local int a5j5ScratchWasClean;
 NSMutableData *a5j5JobScratch(void)
 {
     static _Thread_local void *kept;
-    if(!kept){NSMutableData *d=[NSMutableData dataWithLength:A5RuntimeJobBytes];if(d)kept=(__bridge_retained void *)d;}
+    if(!kept){NSMutableData *d=[NSMutableData dataWithLength:A5RuntimeJobBytes];
+        if(d){kept=(__bridge_retained void *)d;a5j5ScratchBytes=d.mutableBytes;a5j5ScratchClean=1;}}
+    a5j5ScratchWasClean=kept&&a5j5ScratchClean;a5j5ScratchClean=0;
     return kept?(__bridge NSMutableData *)kept:[NSMutableData dataWithLength:A5RuntimeJobBytes];
 }
 extern unsigned a5_tiler_bin_override;
@@ -2388,7 +2393,12 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         A5RuntimePathBlendCoverageAdd:A5RuntimeBlendPremultipliedSourceOver;
                     memcpy(pathDraw.colorAttachments,command.colorAttachments,sizeof(pathDraw.colorAttachments));
                     encoded=A5MaliEncodeRuntimePathPass(&pathDraw,jobs.mutableBytes,jobs.length);
-                }else encoded=A5MaliEncodeRuntimeMiscPass(&command,jobs.mutableBytes,jobs.length);
+                }else{
+                    static int zeroOff=-1;if(zeroOff<0)zeroOff=getenv("A5J5_NO_ZEROED_SCRATCH")!=NULL;
+                    encoded=(a5j5ScratchWasClean&&!zeroOff&&jobs.mutableBytes==a5j5ScratchBytes)?
+                        A5MaliEncodeRuntimeMiscPassZeroed(&command,jobs.mutableBytes,jobs.length):
+                        A5MaliEncodeRuntimeMiscPass(&command,jobs.mutableBytes,jobs.length);
+                }
                 A5J5StatAdd(A5J5StatJobUS,A5MaliElapsedUS(t2,A5MaliWallUS()));
                 logNativePhase(diagnosticID,path?"path-emitter":"misc-emitter",profile->passes[pass].passID,encoded);
                 if(encoded)return encoded==A5RuntimeUnsupported?kIOReturnUnsupported:kIOReturnBadArgument;

@@ -12,6 +12,8 @@ _Static_assert(sizeof(A5NativeSubmitRequest)==120,"native submit ABI");
 _Static_assert(sizeof(A5NativeSubmitResult)==40,"native fences ABI");
 _Static_assert(sizeof(A5NativeBatchRequest)==24&&sizeof(A5NativeBatchResult)==352,"native batch ABI");
 static _Thread_local int submissionMayBeActive;
+_Thread_local void *a5j5ScratchBytes;
+_Thread_local int a5j5ScratchClean;
 #include "A5MaliNativeBatch.inc"
 
 void A5MaliBeginNativeSubmissionTracking(void){if(!nativeBatch||!nativeBatch->error)submissionMayBeActive=0;if(nativeBatch)nativeBatch->accepted=0;}

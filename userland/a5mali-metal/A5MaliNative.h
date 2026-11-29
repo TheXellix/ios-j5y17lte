@@ -8,6 +8,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* j5y17lte: the calling thread's 256 KiB job scratch. When a batched
+ * submit compacts it, the copied ranges are re-zeroed and a5j5ScratchClean
+ * set, so the next encoder may skip its full memset. */
+extern _Thread_local void *a5j5ScratchBytes;
+extern _Thread_local int a5j5ScratchClean;
 kern_return_t A5MaliEvictIdleNativeUpload(A5MaliClient *client);
 void A5MaliDiscardNativeUploads(A5MaliClient *client);
 kern_return_t A5MaliQueryNative(A5MaliClient *,

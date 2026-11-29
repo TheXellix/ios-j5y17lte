@@ -57,6 +57,7 @@ uint32_t A5MaliRuntimeMiscInlineCapacity(uint32_t vertexCount);
 /* j5y17lte: job offset of the vertex job's screen-space float4 position plane. */
 uint32_t A5MaliRuntimeMiscPositionOffset(const A5RuntimeDraw *draw);
 int A5MaliEncodeRuntimeMiscPass(const A5RuntimeMiscDraw *, void *, size_t);
+int A5MaliEncodeRuntimeMiscPassZeroed(const A5RuntimeMiscDraw *, void *, size_t);
 #ifdef __cplusplus
 }
 #endif

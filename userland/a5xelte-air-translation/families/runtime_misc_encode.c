@@ -971,9 +971,14 @@ static int encode(const A5RuntimeMiscDraw*m,uint8_t*d){
  if(nativePreload||r->passFramebufferVA)return A5RuntimeOK;
  return a5_runtime_preload(d,r->descriptorGPUVA,&m->colorAttachments[pass->logicalTarget]);
 }
-int A5MaliEncodeRuntimeMiscPass(const A5RuntimeMiscDraw*m,void*out,size_t n){
- if(!out||n!=SIZE)return A5RuntimeInvalid;memset(out,0,n);
+/* j5y17lte: zeroed!=0 promises out is already all zero (the plugin's job
+ * scratch re-zeroes exactly the ranges it compacted), skipping a 256 KiB
+ * memset per draw. Output is identical either way. */
+static int a5_encode_misc_pass(const A5RuntimeMiscDraw*m,void*out,size_t n,int zeroed){
+ if(!out||n!=SIZE)return A5RuntimeInvalid;if(!zeroed)memset(out,0,n);
  if(m&&m->draw.passFramebufferVA&&((m->draw.passFramebufferVA&63)||m->draw.passFramebufferVA==m->draw.descriptorGPUVA+FB))
   return A5RuntimeInvalid;
  int rc=m?encode(m,out):A5RuntimeInvalid;if(rc)memset(out,0,n);return rc;
 }
+int A5MaliEncodeRuntimeMiscPass(const A5RuntimeMiscDraw*m,void*out,size_t n){return a5_encode_misc_pass(m,out,n,0);}
+int A5MaliEncodeRuntimeMiscPassZeroed(const A5RuntimeMiscDraw*m,void*out,size_t n){return a5_encode_misc_pass(m,out,n,1);}

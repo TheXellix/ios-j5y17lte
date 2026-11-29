@@ -19,6 +19,9 @@ typedef struct {
   * encoding the next draws while the GPU runs this batch; the plugin only
   * joins before reusing the wire buffer, and at the end of the commit. */
  uint8_t *compact2;unsigned wireIndex;
+ /* j5y17lte: items compacted at append time straight into the wire buffer
+  * (wireAt bytes used; 0 = not in use). */
+ uint8_t *wireBuf;size_t wireAt;
  /* j5y17lte: every span the kernel reported in the current mapping epoch.
   * A span changes only with a remap, which changes the epoch, so a query
   * whose tokens are all known needs no kernel call (that call would wait
@@ -158,7 +161,10 @@ static kern_return_t a5NativeBatchFlush(void){
  if(a5j5CompactDisabled<0)a5j5CompactDisabled=getenv("A5J5_NO_COMPACT")!=NULL;
  const uint8_t *wire=s->packet;size_t wireBytes=bytes;
  uint8_t *compact=s->wireIndex&&s->compact2?s->compact2:s->compact;
- if(compact&&!a5j5CompactDisabled&&(s->client->gpuCommandsSupported&A5NativeCompactCapability)){
+ if(s->wireAt){
+  A5NativeBatchRequest c={{1,(uint32_t)s->wireAt,0,0},count,0};memcpy(s->wireBuf,&c,sizeof(c));
+  wire=s->wireBuf;wireBytes=s->wireAt;s->wireAt=0;s->wireBuf=NULL;
+ }else if(compact&&!a5j5CompactDisabled&&(s->client->gpuCommandsSupported&A5NativeCompactCapability)){
   size_t at=sizeof(h);
   for(unsigned i=0;i<count;i++){
    const uint8_t *item=s->packet+sizeof(h)+i*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes);
@@ -301,6 +307,28 @@ kern_return_t A5MaliBeginNativeBatch(A5MaliClient*c){
  }
  s->client=c;s->call=c->call;s->context=c->context;nativeBatch=s;c->call=a5NativeBatchTransport;c->context=s;return KERN_SUCCESS;
 }
+/* A5NativeCompactEncode's format, with memcpy, and on success re-zeroing the
+ * copied ranges of zero (the source job scratch) so it is all zero again. */
+static uint32_t a5j5CompactCopy(const uint8_t *job,uint8_t *out,uint32_t cap,uint8_t *zero){
+ uint32_t used=0,records=0,rs[A5NativeCompactMaxRanges][2];
+ for(uint32_t b=0;b<A5NativeJobBytes;){
+  const uint64_t *w=(const uint64_t *)(const void *)(job+b);
+  if(!(w[0]|w[1]|w[2]|w[3]|w[4]|w[5]|w[6]|w[7])){b+=64u;continue;}
+  uint32_t start=b,last=b;
+  for(b+=64u;b<A5NativeJobBytes;b+=64u){
+   w=(const uint64_t *)(const void *)(job+b);
+   if(w[0]|w[1]|w[2]|w[3]|w[4]|w[5]|w[6]|w[7])last=b;
+   else if(b-last>128u)break;
+  }
+  uint32_t length=last+64u-start;
+  if(records==A5NativeCompactMaxRanges||length+16u>cap-used)return 0;
+  uint32_t h[4]={start,length,0,0};memcpy(out+used,h,16);memcpy(out+used+16u,job+start,length);
+  rs[records][0]=start;rs[records][1]=length;used+=16u+length;++records;b=last+64u;
+ }
+ if(!used||used>=A5NativeJobBytes)return 0;
+ if(zero)for(uint32_t i=0;i<records;i++)memset(zero+rs[i][0],0,rs[i][1]);
+ return used;
+}
 static kern_return_t a5NativeBatchAppend(const A5NativeSubmitRequest*q,const void*jobs){
  A5NativeBatchSession*s=nativeBatch;if(s->error)return s->error;
  if(s->count){A5NativeSubmitRequest first;memcpy(&first,s->packet+sizeof(A5NativeBatchRequest),sizeof(first));
@@ -313,8 +341,29 @@ static kern_return_t a5NativeBatchAppend(const A5NativeSubmitRequest*q,const voi
   {nativeSlotArmed=0;return s->error=kIOReturnBadArgument;} /* encoded for slot 0 */
  nativeSlotArmed=0;
  size_t offset=sizeof(A5NativeBatchRequest)+s->count*(sizeof(*q)+A5NativeJobBytes);
- memcpy(s->packet+offset,q,sizeof(*q));memcpy(s->packet+offset+sizeof(*q),jobs,A5NativeJobBytes);
+ memcpy(s->packet+offset,q,sizeof(*q));
  ((A5NativeSubmitRequest*)(void*)(s->packet+offset))->header.reserved0=role;
+ if(a5j5CompactDisabled<0)a5j5CompactDisabled=getenv("A5J5_NO_COMPACT")!=NULL;
+ static int appendOff=-1;if(appendOff<0)appendOff=getenv("A5J5_NO_APPEND_COMPACT")!=NULL;
+ uint8_t *wire=s->wireIndex&&s->compact2?s->compact2:s->compact;
+ if(!s->count){s->wireAt=0;s->wireBuf=NULL;}
+ if(wire&&!appendOff&&!a5j5CompactDisabled&&(s->client->gpuCommandsSupported&A5NativeCompactCapability)&&
+    (!s->count||s->wireAt)){
+  /* Compact now, straight into the wire buffer: no 256 KiB packet copy and
+   * no second scan at flush. */
+  if(!s->count){s->wireBuf=wire;s->wireAt=sizeof(A5NativeBatchRequest);}
+  A5NativeSubmitRequest item;memcpy(&item,s->packet+offset,sizeof(item));
+  uint8_t *scratch=jobs==a5j5ScratchBytes?(uint8_t *)(uintptr_t)jobs:NULL;
+  uint8_t *payload=s->wireBuf+s->wireAt+sizeof(item);
+  uint32_t n=a5j5CompactCopy(jobs,payload,A5NativeJobBytes,scratch);
+  if(n)item.jobBytes=n;
+  else{memcpy(payload,jobs,A5NativeJobBytes);n=A5NativeJobBytes;if(scratch)memset(scratch,0,A5NativeJobBytes);}
+  memcpy(s->wireBuf+s->wireAt,&item,sizeof(item));s->wireAt+=sizeof(item)+n;
+  if(scratch)a5j5ScratchClean=1;
+ }else{
+  if(s->count&&s->wireAt){nativeSlotArmed=0;return s->error=kIOReturnBadArgument;}
+  memcpy(s->packet+offset+sizeof(*q),jobs,A5NativeJobBytes);
+ }
  if(role==A5NativePassLeader){s->groupLeader=s->count;s->groupCount=1;s->lastKey=nativeNextKey;}
  else if(role==A5NativePassFollower)++s->groupCount;
  s->lastRole=role;
