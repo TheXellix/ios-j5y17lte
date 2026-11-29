@@ -1,0 +1,188 @@
+j5y17lte: 16 small (4 MiB) AS1 surface windows besides the 8 large ones; size-class slot choice
+
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+index 93f76bf..3ea3aae 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+@@ -30,14 +30,22 @@ static_assert(sizeof(kAS1ReadSurfFixture) == 0x3000,
+ 
+ enum {
+     kAS1Page = 4096,
+-    kAS1Slots = kA5G3DAS1SurfaceSlots, /* j5y17lte: 8 (was 4) */
++    kAS1Slots = kA5G3DAS1SurfaceSlots, /* j5y17lte: 8 large + 16 small */
++    kAS1LargeSlots = kA5G3DAS1LargeSlots,
++    kAS1SmallSlots = kAS1Slots - kAS1LargeSlots,
+     kAS1BufferSlots = 4,
+     kAS1PagesPerSlot = 8192,
+     kAS1TablesPerSlot = 16,
+-    kAS1SurfaceTablePages = 3 + kAS1Slots * kAS1TablesPerSlot,
++    kAS1SurfaceTablePages = 3 + kAS1LargeSlots * kAS1TablesPerSlot,
+     kAS1JobTablePage = kAS1SurfaceTablePages,
+     kAS1BufferTablePage = kAS1JobTablePage + 1,
+-    kAS1TablePages = kAS1BufferTablePage + 16,
++    /* j5y17lte: small windows (QuartzCore's many blur/backdrop targets) so
++     * a frame's working set stays mapped and batches need no remap. */
++    kAS1SmallWindow = 0x400000,
++    kAS1SmallTablesPerSlot = kAS1SmallWindow / (512 * 4096),
++    kAS1SmallBase = 0x1C000000,
++    kAS1SmallTablePage = kAS1BufferTablePage + 16,
++    kAS1TablePages = kAS1SmallTablePage + kAS1SmallSlots * kAS1SmallTablesPerSlot,
+     kAS1TableBytes = kAS1TablePages * kAS1Page,
+     kAS1Base = 0x08000000, /* j5y17lte: 8 x 32 MiB windows end at the job VA */
+     kAS1Window = 0x2000000,
+@@ -86,8 +94,11 @@ a5g3d_as1_memattr(void)
+     }
+     return cached;
+ }
+-static_assert(kAS1TableBytes == (3 + kAS1Slots * 16 + 1 + 16) * 4096 &&
+-    kAS1Slots * kAS1Window == kAS1JobVA - kAS1Base &&
++static_assert(kAS1TableBytes == (3 + kAS1LargeSlots * 16 + 1 + 16 + kAS1SmallSlots * 2) * 4096 &&
++    kAS1LargeSlots * kAS1Window == kAS1JobVA - kAS1Base &&
++    kAS1BufferBase + kAS1BufferSlots * kAS1BufferWindow <= kAS1SmallBase &&
++    kAS1SmallBase + kAS1SmallSlots * kAS1SmallWindow - kAS1LockBase <= (1u << (kAS1LockWidth + 1)) &&
++    (kAS1SmallBase & (kAS1SmallWindow - 1)) == 0 && kAS1Slots <= 32 &&
+     kAS1PagesPerSlot * kAS1Page == kAS1Window &&
+     kAS1TablesPerSlot * 512 == kAS1PagesPerSlot &&
+     kAS1JobVA + kAS1JobWindow <= kAS1BufferBase &&
+@@ -97,9 +108,19 @@ static_assert(kAS1TableBytes == (3 + kAS1Slots * 16 + 1 + 16) * 4096 &&
+     kAS1BufferBase + kAS1BufferSlots * kAS1BufferWindow - kAS1LockBase <=
+         (1u << (kAS1LockWidth + 1)) &&
+     (kAS1LockBase & ((1u << (kAS1LockWidth + 1)) - 1)) == 0 &&
+-    ((kAS1Base >> 21) + kAS1Slots * kAS1TablesPerSlot) == (kAS1JobVA >> 21),
++    ((kAS1Base >> 21) + kAS1LargeSlots * kAS1TablesPerSlot) == (kAS1JobVA >> 21),
+     "AS1 bounds: eight 32MiB surfaces, private jobs, four 8MiB buffers");
+ 
++
++/* j5y17lte: per-slot window geometry (large 0..7, small 8..23). */
++static inline uint64_t a5g3d_as1_slot_va(uint32_t slot)
++{ return slot<kAS1LargeSlots ? kAS1Base+(uint64_t)slot*kAS1Window : kAS1SmallBase+(uint64_t)(slot-kAS1LargeSlots)*kAS1SmallWindow; }
++uint32_t a5g3d_as1_slot_window(uint32_t slot)
++{ return slot>=kAS1Slots ? 0 : slot<kAS1LargeSlots ? (uint32_t)kAS1Window : (uint32_t)kAS1SmallWindow; }
++static inline uint32_t a5g3d_as1_slot_table_page(uint32_t slot)
++{ return slot<kAS1LargeSlots ? 3+slot*kAS1TablesPerSlot : kAS1SmallTablePage+(slot-kAS1LargeSlots)*kAS1SmallTablesPerSlot; }
++static inline uint32_t a5g3d_as1_slot_tables(uint32_t slot)
++{ return slot<kAS1LargeSlots ? (uint32_t)kAS1TablesPerSlot : (uint32_t)kAS1SmallTablesPerSlot; }
+ struct A5G3DAS1Context {
+     IOBufferMemoryDescriptor *tables;
+     IOBufferMemoryDescriptor *jobs;
+@@ -277,10 +298,9 @@ a5g3d_as1_tables_init(A5G3DAS1Context *ctx)
+     l0[0] = (physical + kAS1Page) | 3u;
+     l1[0] = (physical + 2 * kAS1Page) | 3u;
+     for (uint32_t slot = 0; slot < kAS1Slots; ++slot) {
+-        for (uint32_t table = 0; table < kAS1TablesPerSlot; ++table) {
+-            const uint32_t index = (kAS1Base >> 21) +
+-                slot * kAS1TablesPerSlot + table;
+-            l2[index] = (physical + (3 + slot * kAS1TablesPerSlot +
++        for (uint32_t table = 0; table < a5g3d_as1_slot_tables(slot); ++table) {
++            const uint32_t index = (uint32_t)(a5g3d_as1_slot_va(slot) >> 21) + table;
++            l2[index] = (physical + (a5g3d_as1_slot_table_page(slot) +
+                 table) * kAS1Page) | 3u;
+         }
+     }
+@@ -415,6 +435,7 @@ a5g3d_as1_map(A5G3DAS1Context *ctx, uint32_t slot, SweetSurface *surface,
+         return false;
+     uint32_t length = 0;
+     if (!a5g3d_as1_surface_valid(surface, &length) ||
++        length > a5g3d_as1_slot_window(slot) ||
+         !a5g3d_as1_pages_valid(surface, length))
+         return false;
+     IOLock *lock = a5g3d_as1_lock();
+@@ -426,7 +447,7 @@ a5g3d_as1_map(A5G3DAS1Context *ctx, uint32_t slot, SweetSurface *surface,
+     surface->retain();
+     uint64_t *l3 = reinterpret_cast<uint64_t *>(
+         static_cast<uint8_t *>(ctx->tables->getBytesNoCopy()) +
+-        (3 + slot * kAS1TablesPerSlot) * kAS1Page);
++        a5g3d_as1_slot_table_page(slot) * kAS1Page);
+     for (uint32_t page = 0; page < length / kAS1Page; ++page) {
+         IOByteCount span = 0;
+         const uint64_t physical = surface->memory->getPhysicalSegment(
+@@ -437,7 +458,7 @@ a5g3d_as1_map(A5G3DAS1Context *ctx, uint32_t slot, SweetSurface *surface,
+     ctx->mappedBytes[slot] = length;
+     const A5G3DAS1Update update = a5g3d_as1_update(ctx, false);
+     if (update == kAS1UpdateBusy) {
+-        bzero(l3, kAS1TablesPerSlot * kAS1Page);
++        bzero(l3, a5g3d_as1_slot_tables(slot) * kAS1Page);
+         ctx->surface[slot] = nullptr;
+         ctx->mappedBytes[slot] = 0;
+         surface->release();
+@@ -463,8 +484,8 @@ a5g3d_as1_unmap(A5G3DAS1Context *ctx, uint32_t slot)
+         return false;
+     }
+     uint8_t *l3 = static_cast<uint8_t *>(ctx->tables->getBytesNoCopy()) +
+-        (3 + slot * kAS1TablesPerSlot) * kAS1Page;
+-    bzero(l3, kAS1TablesPerSlot * kAS1Page);
++        a5g3d_as1_slot_table_page(slot) * kAS1Page;
++    bzero(l3, a5g3d_as1_slot_tables(slot) * kAS1Page);
+     const A5G3DAS1Update update = a5g3d_as1_update(ctx, false);
+     if (update == kAS1UpdateBusy) {
+         SweetSurface *surface = ctx->surface[slot];
+@@ -592,7 +613,7 @@ a5g3d_as1_image(const A5G3DAS1Context *ctx, uint32_t slot)
+ {
+     SweetSurface *surface = ctx->surface[slot];
+     a5_midgard_image image = {};
+-    image.gpu_va = kAS1Base + static_cast<uint64_t>(slot) * kAS1Window;
++    image.gpu_va = a5g3d_as1_slot_va(slot);
+     image.mapped_bytes = ctx->mappedBytes[slot];
+     image.width = surface->width;
+     image.height = surface->height;
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.h b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+index f187290..d68eb8f 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.h
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+@@ -12,7 +12,9 @@ struct A5G3DAS1Context;
+ /* j5y17lte: physical AS1 surface mapping windows (32 MiB each). Four was
+  * the A5's layout; QuartzCore touches far more surfaces, so nearly every
+  * native draw remapped one and ended the userland batch first. */
+-enum { kA5G3DAS1SurfaceSlots = 8 };
++enum { kA5G3DAS1SurfaceSlots = 24, kA5G3DAS1LargeSlots = 8 };
++/* Bytes a surface window can map: slots 0..7 32 MiB, 8..23 4 MiB. */
++uint32_t a5g3d_as1_slot_window(uint32_t slot);
+ /* Only one user client can own hardware AS1 at a time. Returned mappings
+  * are private to that client and have fixed, kernel-selected GPU VAs. */
+ A5G3DAS1Context *a5g3d_as1_create();
+diff --git a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+index f819881..e2f72b9 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+@@ -486,14 +486,25 @@ bool A5XELTEGPUUserClient::ensureSurfaceMappingLocked(uint32_t index,const A5GPU
+     uint32_t occupied=0;
+     for (uint32_t i=0;i<kA5GPUClientMaxResources;i++)
+         if (fSlots[i].mapped) occupied|=1u<<fSlots[i].mappingSlot;
++    /* j5y17lte: windows 8..23 are 4 MiB; a surface that fits takes a free
++     * small window first, then a free large one; larger surfaces only use
++     * large windows. Eviction stays within the windows the surface fits. */
++    uint32_t need=0;
++    if (!a5g3d_as1_surface_backing_valid(fSlots[index].surface.surface,&need) || !need)
++        return failed("surface-size",kA5G3DAS1SurfaceSlots);
++    const bool small=need<=a5g3d_as1_slot_window(kA5G3DAS1LargeSlots);
+     uint32_t physical=kA5G3DAS1SurfaceSlots;
+-    for (uint32_t i=0;i<kA5G3DAS1SurfaceSlots;i++) if (!(occupied&(1u<<i))) { physical=i;break; }
++    if (small)
++        for (uint32_t i=kA5G3DAS1LargeSlots;i<kA5G3DAS1SurfaceSlots;i++) if (!(occupied&(1u<<i))) { physical=i;break; }
++    if (physical==kA5G3DAS1SurfaceSlots)
++        for (uint32_t i=0;i<kA5G3DAS1LargeSlots;i++) if (!(occupied&(1u<<i))) { physical=i;break; }
+     if (physical==kA5G3DAS1SurfaceSlots) {
+-        /* j5y17lte: evict the least recently used unprotected window, not
+-         * the first one in logical order. */
++        /* j5y17lte: evict the least recently used unprotected window that
++         * can hold the surface (not the first one in logical order). */
+         uint32_t lru=kA5GPUClientMaxResources;
+         for (uint32_t i=0;i<kA5GPUClientMaxResources;i++)
+             if (fSlots[i].mapped && !a5gpu_resource_is_protected(protectedSlots,i) &&
++                a5g3d_as1_slot_window(fSlots[i].mappingSlot)>=need &&
+                 (lru==kA5GPUClientMaxResources || fSlots[i].lastUse<fSlots[lru].lastUse)) lru=i;
+         if (lru!=kA5GPUClientMaxResources) {
+             ResourceSlot &victim=fSlots[lru];
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index 7fb064c..a702961 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -24,7 +24,7 @@ bool a5g3d_as1_native_span(A5G3DAS1Context *ctx,uint32_t slot,bool buffer,
+     } else {
+         ok=ok && ctx->surface[slot] && ctx->mappedBytes[slot];
+         if (ok) { SweetSurface *s=ctx->surface[slot];
+-            out->gpuVA=kAS1Base+slot*kAS1Window;
++            out->gpuVA=a5g3d_as1_slot_va(slot);
+             out->bytes=ctx->mappedBytes[slot];out->width=s->width;
+             out->height=s->height;out->rowBytes=s->bytesPerRow;
+             out->pixelFormat=s->pixelFormat; }
