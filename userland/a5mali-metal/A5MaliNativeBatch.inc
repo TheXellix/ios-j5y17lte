@@ -19,6 +19,12 @@ typedef struct {
   * encoding the next draws while the GPU runs this batch; the plugin only
   * joins before reusing the wire buffer, and at the end of the commit. */
  uint8_t *compact2;unsigned wireIndex;
+ /* j5y17lte: every span the kernel reported in the current mapping epoch.
+  * A span changes only with a remap, which changes the epoch, so a query
+  * whose tokens are all known needs no kernel call (that call would wait
+  * for the client lock held by the batch in flight). */
+ uint32_t spanEpoch;unsigned spanSurfaceCount,spanBufferCount,spanHits;
+ A5NativeSpan spanSurfaces[16],spanBuffers[8];A5NativeQueryResult spanBase;
  struct {int active;dispatch_semaphore_t done;unsigned count;const uint8_t *wire;size_t wireBytes;
   A5NativeBatchResult r;size_t size;kern_return_t kr;uint64_t begin,elapsed;
   A5NativeSubmitRequest heads[A5NativeBatchMax];char labels[A5NativeBatchMax][160];} fly;
@@ -191,16 +197,40 @@ static kern_return_t a5NativeBatchFlush(void){
 /* Reorder/subset a previously validated mapping without touching the kernel
  * mapping epoch. Unknown tokens still flush before Query17 can change PTEs.
  * Keep the full cached set so a target-only clear does not discard textures. */
+static void a5NativeSpanRecord(A5NativeBatchSession*s,const A5NativeQueryResult*r){
+ if(!r->flags)return;
+ if(r->flags!=s->spanEpoch){s->spanEpoch=r->flags;s->spanSurfaceCount=s->spanBufferCount=0;}
+ s->spanBase=*r;
+ for(unsigned i=0;i<4;i++){
+  if(r->surfaces[i].token){unsigned j=0;while(j<s->spanSurfaceCount&&s->spanSurfaces[j].token!=r->surfaces[i].token)++j;
+   if(j<16){s->spanSurfaces[j]=r->surfaces[i];if(j==s->spanSurfaceCount)++s->spanSurfaceCount;}}
+  if(r->buffers[i].token){unsigned j=0;while(j<s->spanBufferCount&&s->spanBuffers[j].token!=r->buffers[i].token)++j;
+   if(j<8){s->spanBuffers[j]=r->buffers[i];if(j==s->spanBufferCount)++s->spanBufferCount;}}
+ }
+}
+static int a5NativeSpanQuery(A5NativeBatchSession*s,const A5NativeQueryRequest*q,A5NativeQueryResult*out){
+ static int off=-1;if(off<0)off=getenv("A5J5_NO_SPAN_CACHE")!=NULL;
+ if(off||!s->spanEpoch)return 0;
+ A5NativeQueryResult r=s->spanBase;
+ memset(r.surfaces,0,sizeof(r.surfaces));memset(r.buffers,0,sizeof(r.buffers));r.flags=s->spanEpoch;
+ for(unsigned i=0;i<4;i++){
+  if(q->surfaces[i]){unsigned j=0;while(j<s->spanSurfaceCount&&s->spanSurfaces[j].token!=q->surfaces[i])++j;
+   if(j==s->spanSurfaceCount)return 0;r.surfaces[i]=s->spanSurfaces[j];}
+  if(q->buffers[i]){unsigned j=0;while(j<s->spanBufferCount&&s->spanBuffers[j].token!=q->buffers[i])++j;
+   if(j==s->spanBufferCount)return 0;r.buffers[i]=s->spanBuffers[j];}
+ }
+ *out=r;++s->spanHits;return 1;
+}
 static int a5NativeCachedQuery(A5NativeBatchSession*s,const A5NativeQueryRequest*q,
  A5NativeQueryResult*out){
- if(!s->queryValid)return 0;
+ if(!s->queryValid)return a5NativeSpanQuery(s,q,out);
  A5NativeQueryResult r=s->mapped;
  memset(r.surfaces,0,sizeof(r.surfaces));memset(r.buffers,0,sizeof(r.buffers));
  for(unsigned i=0;i<4;i++){
   if(q->surfaces[i]){unsigned j=0;while(j<4&&s->mapped.surfaces[j].token!=q->surfaces[i])++j;
-   if(j==4)return 0;r.surfaces[i]=s->mapped.surfaces[j];}
+   if(j==4)return a5NativeSpanQuery(s,q,out);r.surfaces[i]=s->mapped.surfaces[j];}
   if(q->buffers[i]){unsigned j=0;while(j<4&&s->mapped.buffers[j].token!=q->buffers[i])++j;
-   if(j==4)return 0;r.buffers[i]=s->mapped.buffers[j];}
+   if(j==4)return a5NativeSpanQuery(s,q,out);r.buffers[i]=s->mapped.buffers[j];}
  }
  *out=r;return 1;
 }
@@ -227,12 +257,13 @@ static kern_return_t a5NativeBatchTransport(void *context,uint32_t selector,cons
    A5NativeSubmitRequest first;memcpy(&first,s->packet+sizeof(A5NativeBatchRequest),sizeof(first));
    if(!kr&&mappedSize==sizeof(mapped)&&mapped.flags&&mapped.flags==first.mappingEpoch){
     memcpy(&s->query,&q,sizeof(q));memcpy(&s->mapped,&mapped,sizeof(mapped));s->queryValid=1;
-    ++s->stableQueries;memcpy(out,&mapped,sizeof(mapped));*size=sizeof(mapped);return KERN_SUCCESS;
+    a5NativeSpanRecord(s,&mapped);++s->stableQueries;memcpy(out,&mapped,sizeof(mapped));*size=sizeof(mapped);return KERN_SUCCESS;
    }
   }
  }
  if(s->count){if(selector==A5NativeQuerySelector)++s->queryBarriers;else ++s->mutationBarriers;}
  kern_return_t kr=a5NativeBatchFlush();if(!kr)kr=a5NativeBatchJoin(s);if(kr)return kr;s->queryValid=0;
+ if(selector!=A5NativeQuerySelector)s->spanEpoch=0; /* mutations may remap */
  size_t outputCapacity=size?*size:0;
  uint64_t transportBegin=A5MaliWallUS();
  kr=s->call(s->context,selector,in,bytes,out,size);
@@ -250,6 +281,7 @@ static kern_return_t a5NativeBatchTransport(void *context,uint32_t selector,cons
  }
  if(!kr&&selector==A5NativeQuerySelector&&in&&bytes==sizeof(s->query)&&out&&size&&*size==sizeof(s->mapped)){
   memcpy(&s->query,in,bytes);memcpy(&s->mapped,out,sizeof(s->mapped));s->queryValid=1;
+  a5NativeSpanRecord(s,&s->mapped);
  }
  return kr;
 }
@@ -404,8 +436,8 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   if(++reports<=8||!(reports&63)||kr)fprintf(stderr,"A5XELTE Metal upload arena: creates=%u writes=%u resets=%u staged_bytes=%llu result=%x uncertain=%u reused=%u retained=%u\n",s->arenaCreates,s->arenaWrites,s->arenaResets,(unsigned long long)s->stagedBytes,(unsigned)kr,submissionMayBeActive,s->arenaReuses,c->nativeUploadPool?kept:0);
  }
  {static unsigned reports;if(++reports<=8||!(reports&63)||kr)fprintf(stderr,
-  "A5XELTE Metal native grouping: queries_cached=%u stable_queries=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",
-  s->queryHits,s->stableQueries,s->queryBarriers,s->mutationBarriers,s->mappingBarriers,s->capacityFlushes,(unsigned)kr,(unsigned long long)s->queryUS,(unsigned long long)s->transportUS,
+  "A5XELTE Metal native grouping: span_hits=%u queries_cached=%u stable_queries=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",
+  s->spanHits,s->queryHits,s->stableQueries,s->queryBarriers,s->mutationBarriers,s->mappingBarriers,s->capacityFlushes,(unsigned)kr,(unsigned long long)s->queryUS,(unsigned long long)s->transportUS,
   (unsigned long long)s->uploadUS,(unsigned long long)s->submitUS);}
  if(f)*f=s->last;c->call=s->call;c->context=s->context;nativeBatch=NULL;free(s->packet);free(s->compact);free(s->compact2);
  if(s->fly.done)dispatch_release(s->fly.done);free(s);return kr;
