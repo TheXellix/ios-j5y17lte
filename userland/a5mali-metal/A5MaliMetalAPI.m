@@ -80,6 +80,25 @@ static void *a5j5LogReader(void *arg)
     }
     return NULL;
 }
+/* j5y17lte: lab switches from the kernel boot-args ("name=value", decimal or
+ * 0x hex), so one build can be measured in several variants per cycle. */
+#include <sys/sysctl.h>
+long a5j5BootArg(const char *name,long fallback)
+{
+    char args[1024]={0};size_t size=sizeof(args)-1;
+    if(sysctlbyname("kern.bootargs",args,&size,NULL,0))return fallback;
+    size_t n=strlen(name);
+    for(char *p=args;(p=strstr(p,name));p+=n){
+        if((p==args||p[-1]==' ')&&p[n]=='=')return strtol(p+n+1,NULL,0);
+    }
+    return fallback;
+}
+extern unsigned a5_tiler_bin_override;
+__attribute__((constructor)) static void a5j5BootArgSwitches(void)
+{
+    /* j5tilebin: 0 automatic flat tiler bins (default), 0x1c7 legacy. */
+    a5_tiler_bin_override=(unsigned)a5j5BootArg("j5tilebin",0);
+}
 __attribute__((constructor)) static void a5j5RedirectProviderLog(void)
 {
     struct stat st;
@@ -106,7 +125,7 @@ __attribute__((constructor)) static void a5j5RedirectProviderLog(void)
         }else{close(pipefd[0]);close(pipefd[1]);dup2(fd,2);close(fd);}
     }else{dup2(fd,2);close(fd);}
     setvbuf(stderr,NULL,_IOLBF,0);
-    fprintf(stderr,"A5J5 provider log start pid=%d\n",getpid());
+    fprintf(stderr,"A5J5 provider log start pid=%d tilebin=%#x\n",getpid(),a5_tiler_bin_override);
 }
 #endif
 /* A build without authenticated compiled profiles exposes only the legacy

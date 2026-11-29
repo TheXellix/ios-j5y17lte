@@ -150,6 +150,43 @@ a5_fb_v5_tiler_disabled(A5FbV5 *f, uint64_t polygon, uint64_t body)
    f->heap_end = polygon;
 }
 
+/* j5y17lte: the T830 has no hierarchical tiling, so the TILER hierarchy_mask
+ * field is a flat bin size, ew | eh << 6 (Mesa pan_choose_tile_size). The
+ * former fixed 0x1c7 meant 1024x1024 bins: one or two bins for the whole
+ * screen, so every 16x16 tile walked every primitive of the draw (CC shapes
+ * with 100-200 triangles took 22-55 ms). Pick the finest bins whose header +
+ * body (Mesa pan_flat_size with (8<<e)-pixel bins, never smaller than the
+ * hardware needs) fit in `bytes`. a5_tiler_bin_override: 0 = automatic,
+ * 0x1c7 = legacy, any other value = that mask (set by the provider from the
+ * j5tilebin boot-arg). */
+extern unsigned a5_tiler_bin_override;
+static inline unsigned a5_flat_size(unsigned w,unsigned h,unsigned mask,unsigned perTile)
+{
+   unsigned tw=(1u<<(mask&7u))*8u,th=(1u<<((mask>>6)&7u))*8u;
+   unsigned raw=((w+tw-1)/tw)*((h+th-1)/th)*perTile;
+   return 0x200u+(raw/0x200u)*0x200u;
+}
+/* Fills hierarchy_mask, polygon_list_size and polygon_list_body; returns the
+ * header size, or 0 when nothing fits (callers keep their legacy layout). */
+static inline unsigned
+a5_fb_v5_flat_tiler(A5FbV5 *f, uint64_t polygon, unsigned bytes)
+{
+   unsigned best=0,bestBins=~0u;
+   if (a5_tiler_bin_override && a5_tiler_bin_override!=0x1c7u) best=a5_tiler_bin_override;
+   else if (!a5_tiler_bin_override)
+      for (unsigned ew=1;ew<=7;ew++) for (unsigned eh=1;eh<=7;eh++) {
+         unsigned mask=ew|(eh<<6);
+         unsigned header=a5_flat_size(f->width,f->height,mask,8),full=a5_flat_size(f->width,f->height,mask,0x200);
+         unsigned tw=8u<<ew,th=8u<<eh,bins=((f->width+tw-1)/tw)*((f->height+th-1)/th);
+         if (header+full<=bytes && bins<bestBins) { best=mask; bestBins=bins; }
+      }
+   if (!best) return 0;
+   unsigned header=a5_flat_size(f->width,f->height,best,8),full=a5_flat_size(f->width,f->height,best,0x200);
+   if (header+full>bytes) return 0;
+   f->hierarchy_mask=best;f->polygon_list=polygon;f->polygon_list_body=polygon+header;f->polygon_list_size=full;
+   return header;
+}
+
 /* One fixed-function BLEND descriptor after the RSD (rsd + RSD length). */
 static inline void
 a5_pack_blend_v5(uint8_t *blend, bool enable, bool load_destination,

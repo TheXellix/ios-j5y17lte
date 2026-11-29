@@ -37,6 +37,7 @@ enum { ARENA=0x20000,ARENA_END=0x30000 };
  * fit in80KiB, without changing the kernel's fixed256KiB job ABI. */
 enum { LARGE_POS=0x2c000 };
 _Static_assert(FB==A5RuntimeMiscFramebufferOffset,"merged-pass leader framebuffer offset");
+_Static_assert(POLY+0x600<=BIG_FS_CODE&&BIG_FS_CODE<HEAP&&FS_CODE+0x2000<=POLY,"polygon list region");
 _Static_assert(LARGE_POS+50*A5RuntimeMiscMaxVertices<=SIZE,"large dual UV");
 static unsigned aligned_plane(unsigned size){return (size+63u)&~63u;}
 static unsigned position_offset(const A5RuntimeDraw*r){return r->vertexCount>A5RuntimeMiscCompactVertices?LARGE_POS:POS;}
@@ -66,7 +67,7 @@ static void buf(uint8_t*d,unsigned at,uint64_t address,unsigned stride,unsigned 
   c.pointer=address;c.stride=stride;c.size=bytes;
  }
 }
-static void framebuffer(uint8_t*d,uint64_t VA,unsigned format,const A5RuntimeImage*out,unsigned tlsShift,uint64_t tlsBase,int preload){
+static void framebuffer(uint8_t*d,uint64_t VA,unsigned format,const A5RuntimeImage*out,unsigned tlsShift,uint64_t tlsBase,int preload,unsigned polyBytes){
  /* j5y17lte T830: v5 MFBD + render target (runtime_fb_v5.h); WLS zero, TLS
   * only for spilling dynamic stages (Panfrost stack shift, shared buffer). */
  A5FbV5 f={.tls_size=tlsShift,.tls_base=tlsBase,.preload=preload,.preload_base=preload?out->gpuVA:0,.width=out->width,.height=out->height,.bound_max_x=out->width-1,.bound_max_y=out->height-1,
@@ -79,9 +80,11 @@ static void framebuffer(uint8_t*d,uint64_t VA,unsigned format,const A5RuntimeIma
   .base=out->gpuVA,.row_stride=out->rowBytes,.surface_stride=out->rowBytes*out->height,.dither=false,
   .polygon_list=VA+POLY,.polygon_list_body=VA+POLY_BODY,.heap_start=VA+HEAP,.heap_end=VA+HEAP+HEAP_SIZE,
   .polygon_list_size=0x200+0x200*((out->width+1023)/1024)*((out->height+1023)/1024),.hierarchy_mask=0x1c7};
+ unsigned header=a5_fb_v5_flat_tiler(&f,VA+POLY,polyBytes);
  a5_pack_fb_v5(d+FB,&f);
- u32(d,POLY_BODY,0xa0000000);
+ u32(d,header?POLY+header:POLY_BODY,0xa0000000);
 }
+unsigned a5_tiler_bin_override;
 static void renderer(uint8_t*d,uint64_t VA,int home,int clear,int generic_color,int generic_textured,int textured_color,unsigned vs_regs,unsigned fs_regs,unsigned blend){
  pan_pack((struct mali_renderer_state_packed*)(d+VS_RSD),RENDERER_STATE,c){
   c.shader.shader=VA+VS_CODE+5;c.shader.attribute_count=generic_color?2:home||generic_textured?3:18;
@@ -889,7 +892,10 @@ static int encode(const A5RuntimeMiscDraw*m,uint8_t*d){
   * with TILE_RANGE_FAULT (js_status 0x58) on the first native draw. */
  static int nativePreload=-1;
  if(nativePreload<0)nativePreload=getenv("A5J5_NATIVE_PRELOAD")!=NULL;
- framebuffer(d,r->descriptorGPUVA,fmt,out,tlsShift,tlsBase,nativePreload);renderer(d,r->descriptorGPUVA,home,clear,generic_color,generic_textured,p->profileID==604||!!(p->flags&A5MaliProfileDynamicColorVarying),vs->workRegisters,fs->workRegisters,
+ /* The polygon list may grow up to the next live region: BIG_FS_CODE when
+  * the fragment lives there, else the tiler heap. */
+ framebuffer(d,r->descriptorGPUVA,fmt,out,tlsShift,tlsBase,nativePreload,
+  (fragmentCode==BIG_FS_CODE?BIG_FS_CODE:HEAP)-POLY);renderer(d,r->descriptorGPUVA,home,clear,generic_color,generic_textured,p->profileID==604||!!(p->flags&A5MaliProfileDynamicColorVarying),vs->workRegisters,fs->workRegisters,
   p->flags&A5MaliProfileInlineSourceOver?0:r->blend);
  if(r->blend==A5RuntimeBlendState){
   A5MaliBlendPlan plan=A5MaliLowerRenderState(&p->attachmentContracts[1].attachments[0]);
