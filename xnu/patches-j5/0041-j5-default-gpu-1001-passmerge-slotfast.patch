@@ -1,0 +1,39 @@
+j5y17lte: defaults: G3D 1001 MHz, merged render passes and slot-range copies on (boot-args 0 disable)
+
+diff --git a/bsd/dev/j5_touch.c b/bsd/dev/j5_touch.c
+index 474024a..458c8a4 100644
+--- a/bsd/dev/j5_touch.c
++++ b/bsd/dev/j5_touch.c
+@@ -287,7 +287,7 @@ j5_gpu_boost(void)
+ 		{728, 4, 112, 0, 762500}, {676, 4, 104, 0, 743750},
+ 		{545, 13, 545, 1, 681250}, {450, 13, 450, 1, 637500},
+ 	};
+-	unsigned want = 728;
++	unsigned want = 1001; /* j5y17lte: stock maximum (ASV 931 mV); was 728 */
+ 	(void)PE_parse_boot_argn("j5gpufreq", &want, sizeof(want));
+ 	vm_offset_t pmu = ml_io_map(0x10484000u, 0x1000);
+ 	vm_offset_t cmu = ml_io_map(0x11460000u, 0x1000);
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index c9b308d..ec09e22 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -145,7 +145,8 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+     if (mode!=kAS1NativeFragment) {
+         uint8_t *slot=static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase;
+         static int fast=-1;
+-        if (fast<0) { int v=0; fast=PE_parse_boot_argn("j5slotfast",&v,sizeof(v)) && v==1; }
++        /* Default on since 2026-11-29 (cycle bQ); j5slotfast=0 disables. */
++        if (fast<0) { int v=1; (void)PE_parse_boot_argn("j5slotfast",&v,sizeof(v)); fast=v==1; }
+         /* j5y17lte j5slotfast: the item is all zero outside its ranges, so
+          * the slot only needs the previous item's ranges (re-zeroed from the
+          * input) and its own ranges. GPU-written planes need no reset; the
+@@ -295,7 +296,8 @@ A5G3DAS1SubmitStatus a5g3d_as1_submit_native(A5G3DAS1Context *ctx,
+ bool a5g3d_as1_pass_enabled()
+ {
+     static int cached=-1;
+-    if (cached<0) { int v=0; cached=PE_parse_boot_argn("j5passmerge",&v,sizeof(v)) && v==1; }
++    /* Default on since 2026-11-29 (cycles bE..bQ); j5passmerge=0 disables. */
++    if (cached<0) { int v=1; (void)PE_parse_boot_argn("j5passmerge",&v,sizeof(v)); cached=v==1; }
+     return cached==1;
+ }
+ /* j5y17lte merged render passes (A5NativePassCapability): item i lives in

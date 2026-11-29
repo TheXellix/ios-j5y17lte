@@ -306,3 +306,15 @@ code must stay disabled (a5touch=0 a5touchprobe=0 a5keys=0, no a5gpu).
 - Provider CPU: one reused 256 KiB job buffer per thread (encode 22 -> 2 ms per 27-draw frame).
   27-draw boot frame 187 -> 146 ms (~83 ms kernel+GPU, ~63 ms CPU).
 - Next: asynchronous Batch20 (overlap CPU and GPU), uniform hoisting for the colour-matrix filters.
+- Async Batch20 + epoch span cache (provider) and xnu 0039 (16 small 4 MiB AS1 windows besides the 8 large):
+  query barriers 10 -> 0-6 per commit; Control Center 1-2 -> 5-6 frames/s, ~50-80 ms per frame (cycle bI).
+- Apps: the image build excluded every stock app (only 6 hidden UI services). Added 133 apps from the IPSW, but
+  iOS registers apps only when the LaunchServices database is rebuilt
+  (/private/var/mobile/Containers/Data/InternalDaemon/F13C62BE-.../Library/Caches/*LaunchServices*.csstore).
+  Deleting it with all 133 apps hung the boot (installd never ran; 15 min on the logo). With the 6 base services it
+  rebuilt in ~5 min; with Settings, Safari, Photos and Camera added the apps appear and work (bN). One of the other
+  ~129 apps blocks the rebuild (to bisect). Wallpaper: files and CollectionsPoster.appex present, no poster
+  extension is ever launched (still black). Reduce Transparency draws black/white tile squares (separate bug).
+- Settings: ~60-100 draws per frame at ~1.25-1.5 ms each. xnu 0040 (j5slotfast): copy and cache-store only the
+  changed job ranges per slot (Panfrost zeroes only the polygon list head): kernel+GPU per draw 0.69 -> 0.49 ms (bQ).
+- xnu 0041: defaults G3D 1001 MHz, j5passmerge=1, j5slotfast=1.
