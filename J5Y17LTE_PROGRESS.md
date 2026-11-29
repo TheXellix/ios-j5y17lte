@@ -290,3 +290,19 @@ code must stay disabled (a5touch=0 a5touchprobe=0 a5keys=0, no a5gpu).
   b70 (user: blur/colors perfect): CC/notification gradient 183 -> 68 ms max, narrow_blur 40 -> <5 ms,
   avg batch 6.7 -> 4.7 ms. During interaction the GPU is busy only 22-49% of each second: the next
   bottleneck is CPU-side (synchronous submit/wait per commit, CoreAnimation, provider encode).
+
+### 2026-11-29 — speed: batching, per-draw GPU timing, flat tiler bins
+- xnu 0035/0036: 8 AS1 surface windows (base 0x08000000), LRU eviction, stable Query17; the provider tries
+  the stable query before draining the batch (20-22 -> 6-10 barriers per 26-draw commit).
+- xnu 0037: per-job tiler/fragment GPU time in Batch20 results; provider logs `A5J5 draw gpu` with
+  fragment code size/registers (fsN/rM) in each label.
+- GPU clock: j5gpufreq=1001 (stock maximum, ASV 931 mV) halves the heavy colour-matrix filter (68 -> 32 ms).
+- xnu 0038 + provider: merged render passes (j5passmerge=1): 8 job slots, leader/follower groups share one
+  fragment job (one preload/writeback per group). Correct, but frames were dominated by a few heavy draws.
+- **Flat tiler bins** (biggest win): the T830 has no hierarchical tiling, hierarchy_mask is a flat bin size;
+  the fixed 0x1c7 meant 1024x1024 bins, so every tile walked every primitive. CC shape draws cost
+  ~0.29 ms per triangle (v1076: 102 ms). With the finest square-ish bins that fit (750x1334: 128x256):
+  v1076 102 -> 6.8 ms, v574 55 -> 4.4, v304 29 -> 3.2. 165-draw CC frame: GPU ~400 -> ~150 ms.
+- Provider CPU: one reused 256 KiB job buffer per thread (encode 22 -> 2 ms per 27-draw frame).
+  27-draw boot frame 187 -> 146 ms (~83 ms kernel+GPU, ~63 ms CPU).
+- Next: asynchronous Batch20 (overlap CPU and GPU), uniform hoisting for the colour-matrix filters.
