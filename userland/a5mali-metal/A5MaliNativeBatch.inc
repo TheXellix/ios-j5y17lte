@@ -8,7 +8,7 @@ typedef struct {
  A5NativeQueryRequest query;A5NativeQueryResult mapped;
  A5MaliFence last; kern_return_t error;
  A5NativeUploadArena arenas[4];unsigned arenaResets,arenaCreates,arenaWrites,arenaReuses,awaitingUploadSubmit;
- unsigned queryHits,queryBarriers,mutationBarriers,mappingBarriers,capacityFlushes;
+ unsigned queryHits,queryBarriers,mutationBarriers,mappingBarriers,capacityFlushes,stableQueries;
  uint64_t queryUS,transportUS,uploadUS,submitUS;
  uint64_t stagedBytes;
  char labels[A5NativeBatchMax][160];
@@ -145,6 +145,25 @@ static kern_return_t a5NativeBatchTransport(void *context,uint32_t selector,cons
   A5NativeQueryRequest q;A5NativeQueryResult r;memcpy(&q,in,sizeof(q));
   if(q.header.version==1&&q.header.size==sizeof(q)&&!q.header.reserved0&&!q.header.reserved1&&a5NativeCachedQuery(s,&q,&r)){
    ++s->queryHits;memcpy(out,&r,sizeof(r));*size=sizeof(r);return KERN_SUCCESS;
+  }
+  /* j5y17lte: with pending draws, first ask the kernel for a stable query
+   * (A5NativeStableQueryCapability): it resolves only tokens already mapped
+   * and changes no PTE, so the pending batch stays valid and keeps growing
+   * instead of draining the GPU before every draw. Not ready (something
+   * must be mapped) or another epoch: the original flush-then-query. */
+  static int stableOff=-1;if(stableOff<0)stableOff=getenv("A5J5_NO_STABLE_QUERY")!=NULL;
+  if(s->count&&!stableOff&&(s->client->gpuCommandsSupported&A5NativeStableQueryCapability)&&
+     q.header.version==1&&q.header.size==sizeof(q)&&!q.header.reserved0&&!q.header.reserved1){
+   A5NativeQueryRequest stable=q;stable.header.reserved0=A5NativeQueryStable;
+   A5NativeQueryResult mapped={0};size_t mappedSize=sizeof(mapped);
+   uint64_t stableBegin=A5MaliWallUS();
+   kern_return_t kr=s->call(s->context,selector,&stable,sizeof(stable),&mapped,&mappedSize);
+   s->queryUS+=A5MaliElapsedUS(stableBegin,A5MaliWallUS());
+   A5NativeSubmitRequest first;memcpy(&first,s->packet+sizeof(A5NativeBatchRequest),sizeof(first));
+   if(!kr&&mappedSize==sizeof(mapped)&&mapped.flags&&mapped.flags==first.mappingEpoch){
+    memcpy(&s->query,&q,sizeof(q));memcpy(&s->mapped,&mapped,sizeof(mapped));s->queryValid=1;
+    ++s->stableQueries;memcpy(out,&mapped,sizeof(mapped));*size=sizeof(mapped);return KERN_SUCCESS;
+   }
   }
  }
  if(s->count){if(selector==A5NativeQuerySelector)++s->queryBarriers;else ++s->mutationBarriers;}
@@ -284,8 +303,8 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   if(++reports<=8||!(reports&63)||kr)fprintf(stderr,"A5XELTE Metal upload arena: creates=%u writes=%u resets=%u staged_bytes=%llu result=%x uncertain=%u reused=%u retained=%u\n",s->arenaCreates,s->arenaWrites,s->arenaResets,(unsigned long long)s->stagedBytes,(unsigned)kr,submissionMayBeActive,s->arenaReuses,c->nativeUploadPool?kept:0);
  }
  {static unsigned reports;if(++reports<=8||!(reports&63)||kr)fprintf(stderr,
-  "A5XELTE Metal native grouping: queries_cached=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",
-  s->queryHits,s->queryBarriers,s->mutationBarriers,s->mappingBarriers,s->capacityFlushes,(unsigned)kr,(unsigned long long)s->queryUS,(unsigned long long)s->transportUS,
+  "A5XELTE Metal native grouping: queries_cached=%u stable_queries=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",
+  s->queryHits,s->stableQueries,s->queryBarriers,s->mutationBarriers,s->mappingBarriers,s->capacityFlushes,(unsigned)kr,(unsigned long long)s->queryUS,(unsigned long long)s->transportUS,
   (unsigned long long)s->uploadUS,(unsigned long long)s->submitUS);}
  if(f)*f=s->last;c->call=s->call;c->context=s->context;nativeBatch=NULL;free(s->packet);free(s->compact);free(s);return kr;
 }

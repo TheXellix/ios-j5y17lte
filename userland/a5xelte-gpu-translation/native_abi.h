@@ -13,7 +13,12 @@ enum { A5NativeQuerySelector=17, A5NativeSubmitSelector=18,
        /* j5y17lte: the kernel accepts a coverage hint in SubmitRequest.reserved */
        A5NativeBoundsCapability=128,
        /* j5y17lte: Batch20 items may carry a compact job (see below) */
-       A5NativeCompactCapability=256, A5NativeCompactMaxRanges=64 };
+       A5NativeCompactCapability=256, A5NativeCompactMaxRanges=64,
+       /* j5y17lte: Query17 with header.reserved0 == A5NativeQueryStable
+        * resolves only tokens that are already mapped and never maps or
+        * evicts (no PTE or epoch change); otherwise kIOReturnNotReady. A
+        * pending batch stays valid across such a query. */
+       A5NativeStableQueryCapability=512, A5NativeQueryStable=1 };
 typedef struct { uint32_t version,size,reserved0,reserved1; } A5NativeHeader;
 typedef struct {
     A5NativeHeader header;
