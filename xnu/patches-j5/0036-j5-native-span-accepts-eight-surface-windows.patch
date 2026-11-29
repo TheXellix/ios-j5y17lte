@@ -1,0 +1,16 @@
+j5y17lte: a5g3d_as1_native_span accepts surface windows 4..7 (b73: Query17 NotReady)
+
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index f8a573d..cbb60b4 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -13,7 +13,8 @@ bool a5g3d_as1_native_available()
+ bool a5g3d_as1_native_span(A5G3DAS1Context *ctx,uint32_t slot,bool buffer,
+     A5NativeSpan *out)
+ {
+-    if (!ctx || !out || slot>=4 || !a5g3d_as1_native_available()) return false;
++    if (!ctx || !out || slot>=(buffer?(uint32_t)kAS1BufferSlots:(uint32_t)kAS1Slots) ||
++        !a5g3d_as1_native_available()) return false;
+     IOLock *lock=a5g3d_as1_lock(); IOLockLock(lock);
+     bool ok=gAS1Owner==ctx && !ctx->poisoned && ctx->installed;
+     if (buffer) {
