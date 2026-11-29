@@ -2380,7 +2380,8 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     !profile->passes[pass].vertex.tlsBytes&&!profile->passes[pass].fragment.tlsBytes&&
                     command.draw.vertexCount<=64&&command.draw.indexCount<=96;
                  unsigned jobSlot=0,leaderSlot=0;int follower=0;
-                 kr=A5MaliNativeSlot(client,mapped.flags,&key,eligible,&jobSlot,&leaderSlot,&follower);if(kr)return kr;
+                 {uint64_t s0=A5MaliWallUS();kr=A5MaliNativeSlot(client,mapped.flags,&key,eligible,&jobSlot,&leaderSlot,&follower);
+                  A5J5StatAdd(A5J5StatSlotUS,A5MaliElapsedUS(s0,A5MaliWallUS()));}if(kr)return kr;
                  command.draw.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes;
                  command.draw.passFramebufferVA=follower?mapped.jobVA+(uint64_t)leaderSlot*A5NativeJobBytes+A5RuntimeMiscFramebufferOffset:0;}
                 uint64_t t1=A5MaliWallUS();

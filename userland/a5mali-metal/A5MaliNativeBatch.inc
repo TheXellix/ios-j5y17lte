@@ -142,7 +142,9 @@ static void a5NativeBatchWorker(void*context){
 /* Wait for the batch in flight, then validate it. */
 static kern_return_t a5NativeBatchJoin(A5NativeBatchSession*s){
  if(!s||!s->fly.active)return s?s->error:KERN_SUCCESS;
- dispatch_semaphore_wait(s->fly.done,DISPATCH_TIME_FOREVER);s->fly.active=0;
+ {uint64_t j0=A5MaliWallUS();dispatch_semaphore_wait(s->fly.done,DISPATCH_TIME_FOREVER);
+  A5J5StatAdd(A5J5StatJoinUS,A5MaliElapsedUS(j0,A5MaliWallUS()));A5J5StatAdd(A5J5StatJoins,1);}
+ s->fly.active=0;
  kern_return_t kr=a5NativeBatchComplete(s,s->fly.count,s->fly.heads,s->fly.labels,s->fly.kr,&s->fly.r,s->fly.size,s->fly.elapsed,s->fly.wireBytes);
  return kr?kr:s->error;
 }
