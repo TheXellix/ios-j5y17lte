@@ -61,6 +61,10 @@ typedef struct {
      * (large QuartzCore blurs). Mapped by the kernel like any other native
      * buffer; at least A5RuntimeTLSBytes. Zero when no stage needs TLS. */
     A5RuntimeBuffer threadStorage;
+    /* j5y17lte merged render pass follower (A5NativePassCapability): its
+     * tiler uses this framebuffer descriptor GPU VA (the pass leader's, with
+     * the open tiler context) and the job has no preload. Zero otherwise. */
+    uint64_t passFramebufferVA;
     /* The application bindings, indexed by the ORIGINAL Metal slot number.
      * offset is the actual set*Buffer:offset: value, never folded into GPUVA. */
     A5RuntimeBuffer vertexBuffers[31], fragmentBuffers[31];

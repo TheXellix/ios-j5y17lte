@@ -118,7 +118,9 @@ static BOOL encode(A5MaliCommandBuffer *commands,A5MaliMetalTexture *src,
         query.surfaces[0]=source.resource.token;query.surfaces[1]=destination.resource.token;
         A5NativeQueryResult mapped={0};kern_return_t kr=A5MaliQueryNative(client,&query,&mapped);
         resourcePhase(operation,"query17",kr);if(kr)return kr;
-        A5RuntimeResourceOp op={.descriptorGPUVA=mapped.jobVA,.operation=operation,
+        unsigned jobSlot=0,leaderSlot=0;int follower=0;
+        kr=A5MaliNativeSlot(client,mapped.flags,NULL,0,&jobSlot,&leaderSlot,&follower);if(kr)return kr;
+        A5RuntimeResourceOp op={.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes,.operation=operation,
             .sourceType=(unsigned)src.textureType,.destinationType=(unsigned)dst.textureType,
             .sourceX=(unsigned)so.x,.sourceY=(unsigned)so.y,
             .destinationX=(unsigned)to.x,.destinationY=(unsigned)to.y,

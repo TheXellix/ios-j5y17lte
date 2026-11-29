@@ -60,4 +60,6 @@ int A5MaliEncodeRuntimeMiscPass(const A5RuntimeMiscDraw *, void *, size_t);
 #ifdef __cplusplus
 }
 #endif
+/* j5y17lte: offset of the MFBD inside a misc job (merged-pass leaders). */
+#define A5RuntimeMiscFramebufferOffset 0x300
 #endif

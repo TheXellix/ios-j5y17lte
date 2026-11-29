@@ -1,0 +1,418 @@
+j5y17lte: merged render passes (j5passmerge=1): 8 job slots, leader/follower groups, one fragment job per group
+
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+index e6f7ebc..93f76bf 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+@@ -42,7 +42,11 @@ enum {
+     kAS1Base = 0x08000000, /* j5y17lte: 8 x 32 MiB windows end at the job VA */
+     kAS1Window = 0x2000000,
+     kAS1JobVA = A5NativeJobVA,
+-    kAS1JobBytes = A5NativeJobBytes, /* pinned native descriptors/code/scratch */
++    kAS1JobBytes = A5NativeJobBytes, /* one job slot: native descriptors/code/scratch */
++    /* j5y17lte: eight job slots so a merged render pass keeps every draw's
++     * descriptors live until its single fragment job (A5NativePassCapability). */
++    kAS1JobSlots = A5NativeBatchMax,
++    kAS1JobWindow = kAS1JobSlots * A5NativeJobBytes,
+     kAS1BufferBase = 0x18200000,
+     kAS1BufferWindow = 0x800000,
+     kAS1LockWidth = 28, /* released log2(size)-1: aligned 512MiB from kAS1LockBase */
+@@ -86,7 +90,7 @@ static_assert(kAS1TableBytes == (3 + kAS1Slots * 16 + 1 + 16) * 4096 &&
+     kAS1Slots * kAS1Window == kAS1JobVA - kAS1Base &&
+     kAS1PagesPerSlot * kAS1Page == kAS1Window &&
+     kAS1TablesPerSlot * 512 == kAS1PagesPerSlot &&
+-    kAS1JobVA + kAS1JobBytes <= kAS1BufferBase &&
++    kAS1JobVA + kAS1JobWindow <= kAS1BufferBase &&
+     kAS1BufferBase + kAS1BufferSlots * kAS1BufferWindow <= (1u << 30) &&
+     ((kAS1BufferBase >> 21) + kAS1BufferSlots * 4) <= 512 &&
+     kAS1Base >= kAS1LockBase &&
+@@ -105,6 +109,7 @@ struct A5G3DAS1Context {
+     uint32_t bufferBytes[kAS1BufferSlots];
+     uint64_t nextFence;
+     uint64_t completedFence;
++    uint32_t jobBase; /* j5y17lte: byte offset of the current job slot */
+     bool installed;
+     bool poisoned;
+ };
+@@ -262,8 +267,8 @@ a5g3d_as1_tables_init(A5G3DAS1Context *ctx)
+         span < kAS1TableBytes ||
+         physical > 0xffffffffULL - (kAS1TableBytes - 1) ||
+         !ctx->jobs->getBytesNoCopy() || !jobPhysical ||
+-        (jobPhysical & 4095) || jobSpan < kAS1JobBytes ||
+-        jobPhysical > 0xffffefffULL - (kAS1JobBytes - kAS1Page))
++        (jobPhysical & 4095) || jobSpan < kAS1JobWindow ||
++        jobPhysical > 0xffffefffULL - (kAS1JobWindow - kAS1Page))
+         return false;
+     bzero(bytes, kAS1TableBytes);
+     uint64_t *l0 = reinterpret_cast<uint64_t *>(bytes);
+@@ -283,8 +288,8 @@ a5g3d_as1_tables_init(A5G3DAS1Context *ctx)
+         (physical + kAS1JobTablePage * kAS1Page) | 3u;
+     uint64_t *jobsL3 = reinterpret_cast<uint64_t *>(
+         bytes + kAS1JobTablePage * kAS1Page);
+-    static_assert(kAS1JobBytes <= 512 * kAS1Page, "AS1 job L3 bounds");
+-    for (uint32_t page = 0; page < kAS1JobBytes / kAS1Page; ++page)
++    static_assert(kAS1JobWindow <= 512 * kAS1Page, "AS1 job L3 bounds");
++    for (uint32_t page = 0; page < kAS1JobWindow / kAS1Page; ++page)
+         jobsL3[page] = (jobPhysical + page * kAS1Page) | kAS1PageDescriptor;
+     for (uint32_t table = 0; table < 16; ++table)
+         l2[(kAS1BufferBase >> 21) + table] =
+@@ -380,7 +385,7 @@ a5g3d_as1_create()
+         kAS1TableBytes, kAS1Page);
+     ctx->jobs = IOBufferMemoryDescriptor::withOptions(
+         kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+-        kAS1JobBytes, kAS1Page);
++        kAS1JobWindow, kAS1Page);
+     if (!ctx->tables || !ctx->jobs || !a5g3d_as1_tables_init(ctx)) {
+         if (ctx->tables)
+             ctx->tables->release();
+@@ -656,12 +661,12 @@ a5g3d_as1_run_job(A5G3DAS1Context *ctx, vm_offset_t gpu,
+      * varyings/heap remain GPU-owned; never clean stale CPU aliases over them.
+      * A new draw still overwrites and stores the complete immutable snapshot. */
+     if (!nativeContinuation && ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,
+-        0, kAS1JobBytes) != kIOReturnSuccess)
++        ctx->jobBase, kAS1JobBytes) != kIOReturnSuccess)
+         return kAS1SubmitIOError;
+     const uint64_t storeEnd=mach_absolute_time();
+     __sync_synchronize();
+     *fence = ++ctx->nextFence;
+-    a5g3d_as1_write(gpu, slotBase + 0x40, kAS1JobVA + jobOffset);
++    a5g3d_as1_write(gpu, slotBase + 0x40, kAS1JobVA + ctx->jobBase + jobOffset);
+     a5g3d_as1_write(gpu, slotBase + 0x44, 0);
+     a5g3d_as1_write(gpu, slotBase + 0x50, shader);
+     a5g3d_as1_write(gpu, slotBase + 0x54, 0);
+@@ -721,23 +726,23 @@ a5g3d_as1_run_job(A5G3DAS1Context *ctx, vm_offset_t gpu,
+         for (unsigned i=0;i<3;i++) {
+             if ((i==1 && !linkedJobOffset) || headers[i]==UINT32_MAX) continue;
+             if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,
+-                headers[i],32) != kIOReturnSuccess) return kAS1SubmitIOError;
++                ctx->jobBase+headers[i],32) != kIOReturnSuccess) return kAS1SubmitIOError;
+             flushedBytes+=32;
+         }
+     } else if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,
+-        0, kAS1JobBytes) != kIOReturnSuccess) return kAS1SubmitIOError;
++        ctx->jobBase, kAS1JobBytes) != kIOReturnSuccess) return kAS1SubmitIOError;
+     __sync_synchronize();
+     const uint32_t header = *reinterpret_cast<const uint32_t *>(
+-        static_cast<const uint8_t *>(ctx->jobs->getBytesNoCopy()) + jobOffset);
++        static_cast<const uint8_t *>(ctx->jobs->getBytesNoCopy()) + ctx->jobBase + jobOffset);
+     if (completion)
+         completion->headerStatus = header;
+     const uint32_t linkedHeader = linkedJobOffset ?
+         *reinterpret_cast<const uint32_t *>(
+-            static_cast<const uint8_t *>(ctx->jobs->getBytesNoCopy()) +
++            static_cast<const uint8_t *>(ctx->jobs->getBytesNoCopy()) + ctx->jobBase +
+             linkedJobOffset) : 1u;
+     const uint32_t extraHeader=extraJobOffset==UINT32_MAX?1u:
+         *reinterpret_cast<const uint32_t *>(
+-            static_cast<const uint8_t *>(ctx->jobs->getBytesNoCopy())+extraJobOffset);
++            static_cast<const uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase+extraJobOffset);
+     if (extraJobOffset!=UINT32_MAX && (extraHeader&0xffu)!=1u)
+         IOLog("A5XELTE G3D native: preload header incomplete=%08x\n",extraHeader);
+     if (completion)
+@@ -777,6 +782,7 @@ a5g3d_as1_submit(A5G3DAS1Context *ctx,
+     const bool samples = request.operation == kAS1CopyBGRA ||
+         request.operation == kAS1DrawTexturedQuadBGRA ||
+         request.operation == kAS1ReadSurfBGRA;
++    if (ctx) ctx->jobBase = 0; /* typed jobs use job slot 0 */
+     if (!ctx || request.destinationSlot >= kAS1Slots ||
+         (request.operation != kAS1ClearBGRA && !samples) ||
+         (samples &&
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.h b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+index 1b0ae74..f187290 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.h
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.h
+@@ -72,7 +72,10 @@ bool a5g3d_as1_native_span(A5G3DAS1Context *,uint32_t,bool,A5NativeSpan *);
+ A5G3DAS1SubmitStatus a5g3d_as1_submit_native(A5G3DAS1Context *,
+     const A5NativeSubmitRequest &,const uint8_t *,uint32_t,uint32_t,uint32_t,
+     A5G3DAS1Completion *);
+-struct A5NativePhysicalUse {uint32_t reads,writes,buffers;};
++/* role: A5NativePassRole (0 = own pass, 1 = merged-pass leader, 2 = follower). */
++struct A5NativePhysicalUse {uint32_t reads,writes,buffers,role;};
++/* j5y17lte: boot-arg j5passmerge=1 enables merged render passes. */
++bool a5g3d_as1_pass_enabled();
+ void a5g3d_as1_submit_native_batch(A5G3DAS1Context *,const uint8_t *,const A5NativePhysicalUse *,unsigned,
+     uint32_t,uint32_t,uint32_t,A5NativeBatchResult *);
+ /* On an ambiguous MMU update, keep the context and all surfaces pinned. */
+diff --git a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+index 16009b8..f819881 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+@@ -361,7 +361,7 @@ A5XELTEGPUUserClient::query(IOExternalMethodArguments *args)
+         (a5g3d_as1_native_available() ? ((1u<<16)|(1u<<17)|(1u<<18)|(1u<<19)) : 0);
+     result.gpuCommandsSupported = 15 |
+         (a5g3d_as1_read_surf_available() ? 16 : 0) |
+-        (a5g3d_as1_native_available() ? (A5NativeCapability|A5NativeBatchCapability|A5NativeBoundsCapability|A5NativeCompactCapability|A5NativeStableQueryCapability|A5NativeTimingCapability) : 0);
++        (a5g3d_as1_native_available() ? (A5NativeCapability|A5NativeBatchCapability|A5NativeBoundsCapability|A5NativeCompactCapability|A5NativeStableQueryCapability|A5NativeTimingCapability|(a5g3d_as1_pass_enabled()?A5NativePassCapability:0)) : 0);
+     memcpy(args->structureOutput, &result, sizeof(result));
+     args->structureOutputSize = sizeof(result);
+     return kIOReturnSuccess;
+diff --git a/iokit/Kernel/arm/A5XELTENativeABI.h b/iokit/Kernel/arm/A5XELTENativeABI.h
+index 316b224..8e13819 100644
+--- a/iokit/Kernel/arm/A5XELTENativeABI.h
++++ b/iokit/Kernel/arm/A5XELTENativeABI.h
+@@ -21,7 +21,14 @@ enum { A5NativeQuerySelector=17, A5NativeSubmitSelector=18,
+        A5NativeStableQueryCapability=512, A5NativeQueryStable=1,
+        /* j5y17lte: Batch20 results carry each job's GPU time in
+         * SubmitResult.reserved (A5NativeJobTiming). */
+-       A5NativeTimingCapability=1024 };
++       A5NativeTimingCapability=1024,
++       /* j5y17lte merged render passes (kernel boot-arg j5passmerge=1): every
++        * Batch20 item i is encoded for job slot i (A5NativeJobVA + i *
++        * A5NativeJobBytes); SubmitRequest.header.reserved0 is its role. A
++        * leader runs vertex/tiler; followers (same written surface, their
++        * tiler pointed at the leader's framebuffer descriptor, no preload)
++        * add primitives to it; one fragment job of the leader shades all. */
++       A5NativePassCapability=2048, A5NativePassLeader=1, A5NativePassFollower=2 };
+ typedef struct { uint32_t version,size,reserved0,reserved1; } A5NativeHeader;
+ typedef struct {
+     A5NativeHeader header;
+diff --git a/iokit/Kernel/arm/A5XELTENativeClient.inc b/iokit/Kernel/arm/A5XELTENativeClient.inc
+index d268160..65cc155 100644
+--- a/iokit/Kernel/arm/A5XELTENativeClient.inc
++++ b/iokit/Kernel/arm/A5XELTENativeClient.inc
+@@ -258,12 +258,17 @@ IOReturn A5XELTEGPUUserClient::nativeBatch(IOExternalMethodArguments*args){
+  A5NativePhysicalUse uses[A5NativeBatchMax]={};
+  for(unsigned i=0;i<header.count;i++){
+   uint8_t*entry=copy+sizeof(header)+i*stride;A5NativeSubmitRequest r;memcpy(&r,entry,sizeof(r));
++  /* j5y17lte: header.reserved0 carries the merged-pass role (A5NativePassCapability). */
++  const uint32_t role=r.header.reserved0;r.header.reserved0=0;memcpy(entry,&r,sizeof(r));
++  const bool passes=a5g3d_as1_pass_enabled();
++  if(role>A5NativePassFollower||(role&&(!passes||r.profileID==0||(role==A5NativePassFollower&&(!i||!uses[i-1].role))))){kr=kIOReturnBadArgument;break;}
++  const uint64_t jobVA=A5NativeJobVA+(passes?(uint64_t)i*A5NativeJobBytes:0);
+   bool profile=r.profileID==0||(r.profileID>=99&&r.profileID<=108)||(r.profileID>=200&&r.profileID<=208)||(r.profileID>=300&&r.profileID<=302)||r.profileID==500||r.profileID==501||(r.profileID>=600&&r.profileID<=606)||r.profileID==65536;
+-  if(!a5gpu_valid_header(reinterpret_cast<A5GPUClientHeader*>(&r.header),sizeof(r))||!A5NativeBoundsHintValid(r.reserved,r.jobBytes,r.profileID==0)||!r.mappingEpoch||r.jobBytes!=A5NativeJobBytes||((r.readSurfaces|r.writeSurfaces|r.readBuffers)&~15u)||!r.writeSurfaces||!profile||!A5NativeSameEpoch(&first,&r)||A5NativeCheckJobChain(entry+sizeof(r),r.jobBytes,A5NativeJobVA,r.vertexOffset,r.tilerOffset,r.fragmentOffset,r.profileID==0)<0){kr=kIOReturnBadArgument;break;}
++  if(!a5gpu_valid_header(reinterpret_cast<A5GPUClientHeader*>(&r.header),sizeof(r))||!A5NativeBoundsHintValid(r.reserved,r.jobBytes,r.profileID==0)||!r.mappingEpoch||r.jobBytes!=A5NativeJobBytes||((r.readSurfaces|r.writeSurfaces|r.readBuffers)&~15u)||!r.writeSurfaces||!profile||!A5NativeSameEpoch(&first,&r)||A5NativeCheckJobChain(entry+sizeof(r),r.jobBytes,jobVA,r.vertexOffset,r.tilerOffset,r.fragmentOffset,r.profileID==0)<0){kr=kIOReturnBadArgument;break;}
+   uint32_t reads=0,writes=0,buffers=0;
+   kr=r.mappingEpoch!=fMappingEpoch?kIOReturnNotReady:nativeTokensLocked(r.surfaces,r.buffers,nullptr,r.readSurfaces,r.writeSurfaces,r.readBuffers,&reads,&writes,&buffers);
+   if(kr)break;allReads|=reads;allWrites|=writes;allBuffers|=buffers;
+-  uses[i]={reads,writes,buffers};
++  uses[i]={reads,writes,buffers,role};
+  }
+  const uint64_t validateEnd=mach_absolute_time();
+  if(!kr)a5g3d_as1_submit_native_batch(fAS1,copy+sizeof(header),uses,header.count,allReads,allWrites,allBuffers,&out);
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index 6e0904e..7fb064c 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -38,13 +38,20 @@ bool a5g3d_as1_native_span(A5G3DAS1Context *ctx,uint32_t slot,bool buffer,
+  * get no primitive from this draw, so preload+writeback there would only
+  * rewrite unchanged pixels. Any non-finite or unusual position keeps the
+  * original bounds. Returns false only on a cache maintenance error. */
+-static bool a5g3d_as1_native_shrink(A5G3DAS1Context *ctx,const A5NativeSubmitRequest &r)
++/* Tile rectangle [x0,y0,x1,y1] the draw can touch, inside the fragment
++ * payload's bounds (whole bounds without a usable hint). False only on a
++ * cache maintenance error. Offsets are relative to the current job slot. */
++static bool a5g3d_as1_native_rect(A5G3DAS1Context *ctx,const A5NativeSubmitRequest &r,int t[4])
+ {
++    uint8_t *job=static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase;
++    const uint32_t *payload=reinterpret_cast<const uint32_t *>(job+r.fragmentOffset+32);
++    const uint32_t w0=payload[0],w1=payload[1];
++    const int bx0=(int)(w0&0xfffu),by0=(int)((w0>>16)&0xfffu),bx1=(int)(w1&0xfffu),by1=(int)((w1>>16)&0xfffu);
++    t[0]=bx0;t[1]=by0;t[2]=bx1;t[3]=by1;
+     if (!r.reserved) return true;
+     const uint32_t count=(r.reserved>>12)&2047u,offset=(r.reserved&4095u)<<6;
+-    if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,offset,count*16u)!=kIOReturnSuccess)
++    if (ctx->jobs->performOperation(kIOMemoryIncoherentIOFlush,ctx->jobBase+offset,count*16u)!=kIOReturnSuccess)
+         return false;
+-    uint8_t *job=static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy());
+     /* No FPU in -mkernel code: floor() of each IEEE-754 binary32 by bits. */
+     const uint32_t *p=reinterpret_cast<const uint32_t *>(job+offset);
+     int minX=0x7fffffff,minY=0x7fffffff,maxX=-0x7fffffff-1,maxY=-0x7fffffff-1;
+@@ -63,42 +70,65 @@ static bool a5g3d_as1_native_shrink(A5G3DAS1Context *ctx,const A5NativeSubmitReq
+         if (v[0]<minX) minX=v[0]; if (v[0]>maxX) maxX=v[0];
+         if (v[1]<minY) minY=v[1]; if (v[1]>maxY) maxY=v[1];
+     }
+-    uint32_t *payload=reinterpret_cast<uint32_t *>(job+r.fragmentOffset+32);
+-    const uint32_t w0=payload[0],w1=payload[1];
+-    int bx0=(int)(w0&0xfffu),by0=(int)((w0>>16)&0xfffu),bx1=(int)(w1&0xfffu),by1=(int)((w1>>16)&0xfffu);
+     /* One pixel of margin for rasterisation rules, then whole 16x16 tiles. */
+     int tx0=(minX-1)>>4,ty0=(minY-1)>>4,tx1=(maxX+1)>>4,ty1=(maxY+1)>>4;
+     if (tx0<bx0) tx0=bx0; if (ty0<by0) ty0=by0;
+     if (tx1>bx1) tx1=bx1; if (ty1>by1) ty1=by1;
+     /* Entirely outside: keep one tile of the original bounds (no-op work). */
+     if (tx0>tx1 || ty0>ty1) { tx0=tx1=bx0; ty0=ty1=by0; }
++    t[0]=tx0;t[1]=ty0;t[2]=tx1;t[3]=ty1;
++    return true;
++}
++/* Write the tile rectangle into the current slot's fragment payload. */
++static bool a5g3d_as1_native_apply(A5G3DAS1Context *ctx,const A5NativeSubmitRequest &r,const int t[4],uint32_t count)
++{
++    uint8_t *job=static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase;
++    uint32_t *payload=reinterpret_cast<uint32_t *>(job+r.fragmentOffset+32);
++    const uint32_t w0=payload[0],w1=payload[1];
++    const int bx0=(int)(w0&0xfffu),by0=(int)((w0>>16)&0xfffu),bx1=(int)(w1&0xfffu),by1=(int)((w1>>16)&0xfffu);
+     static unsigned reports=0;
+     if (++reports<=16 || !(reports&255))
+         IOLog("A5XELTE G3D native bounds: count=%u tiles %d,%d..%d,%d -> %d,%d..%d,%d\n",
+-            count,bx0,by0,bx1,by1,tx0,ty0,tx1,ty1);
+-    if (tx0==bx0 && ty0==by0 && tx1==bx1 && ty1==by1) return true;
+-    payload[0]=(w0&~0x0fff0fffu)|(uint32_t)tx0|((uint32_t)ty0<<16);
+-    payload[1]=(w1&~0x0fff0fffu)|(uint32_t)tx1|((uint32_t)ty1<<16);
++            count,bx0,by0,bx1,by1,t[0],t[1],t[2],t[3]);
++    if (t[0]==bx0 && t[1]==by0 && t[2]==bx1 && t[3]==by1) return true;
++    payload[0]=(w0&~0x0fff0fffu)|(uint32_t)t[0]|((uint32_t)t[1]<<16);
++    payload[1]=(w1&~0x0fff0fffu)|(uint32_t)t[2]|((uint32_t)t[3]<<16);
+     __sync_synchronize();
+     return ctx->jobs->performOperation(kIOMemoryIncoherentIOStore,
+-        r.fragmentOffset+32,8)==kIOReturnSuccess;
++        ctx->jobBase+r.fragmentOffset+32,8)==kIOReturnSuccess;
++}
++static bool a5g3d_as1_native_shrink(A5G3DAS1Context *ctx,const A5NativeSubmitRequest &r)
++{
++    if (!r.reserved) return true;
++    int t[4];
++    return a5g3d_as1_native_rect(ctx,r,t) && a5g3d_as1_native_apply(ctx,r,t,(r.reserved>>12)&2047u);
+ }
+ 
++/* j5y17lte merged render passes: mode kAS1NativeFull runs the item's whole
++ * chain; kAS1NativeTiler only its vertex/tiler chain (the fragment job is
++ * deferred, *rect gets the tiles it touches); kAS1NativeFragment only the
++ * already copied item's fragment job. jobSlot selects the 256 KiB job slot. */
++enum { kAS1NativeFull=0, kAS1NativeTiler=1, kAS1NativeFragment=2 };
+ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+     const A5NativeSubmitRequest &r,const uint8_t *input,
+     uint32_t reads,uint32_t writes,uint32_t buffers,
+-    A5G3DAS1Completion *out,uint32_t cleanImages,uint32_t cleanBuffers,bool flushOutput)
++    A5G3DAS1Completion *out,uint32_t cleanImages,uint32_t cleanBuffers,bool flushOutput,
++    uint32_t jobSlot=0,unsigned mode=kAS1NativeFull,int *rect=nullptr)
+ {
+     if (out) bzero(out,sizeof(*out));
++    if (!ctx || jobSlot>=kAS1JobSlots || mode>kAS1NativeFragment || (mode==kAS1NativeTiler && !rect))
++        return kAS1SubmitInvalid;
++    ctx->jobBase=jobSlot*kAS1JobBytes;
+     bool clear=r.profileID==0;
+     bool profile=clear || (r.profileID>=99 && r.profileID<=108) ||
+         (r.profileID>=200 && r.profileID<=208) || (r.profileID>=300 && r.profileID<=302) ||
+         r.profileID==500 || r.profileID==501 || r.profileID==600 || r.profileID==601 ||
+         r.profileID==602 || r.profileID==603 || r.profileID==604 || r.profileID==605 || r.profileID==606 || r.profileID==65536;
+-    int chain=A5NativeCheckJobChain(input,r.jobBytes,kAS1JobVA,
++    int chain=A5NativeCheckJobChain(input,r.jobBytes,kAS1JobVA+ctx->jobBase,
+         r.vertexOffset,r.tilerOffset,r.fragmentOffset,clear);
+     if (!ctx || !input || !out || !a5g3d_as1_native_available() || !profile ||
+-        ((reads|writes)&~((1u<<kAS1Slots)-1u)) || (buffers&~15u) || !writes || chain<0) return kAS1SubmitInvalid;
++        ((reads|writes)&~((1u<<kAS1Slots)-1u)) || (buffers&~15u) || !writes || chain<0 ||
++        (clear && mode!=kAS1NativeFull)) return kAS1SubmitInvalid;
+     if (gAS1Owner!=ctx || ctx->poisoned || !ctx->installed) {
+         return kAS1SubmitInvalid;
+     }
+@@ -110,9 +140,10 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+      * Inputs remain retained in the caller's resource table for this whole call.
+      */
+     const uint64_t copyBegin=mach_absolute_time();
+-    memcpy(ctx->jobs->getBytesNoCopy(),input,r.jobBytes);
++    if (mode!=kAS1NativeFragment)
++        memcpy(static_cast<uint8_t *>(ctx->jobs->getBytesNoCopy())+ctx->jobBase,input,r.jobBytes);
+     const uint64_t copyEnd=mach_absolute_time();
+-    for (uint32_t i=0;i<kAS1Slots;i++) {
++    for (uint32_t i=0;i<kAS1Slots&&mode!=kAS1NativeFragment;i++) {
+         if ((cleanImages&(1u<<i)) &&
+             ctx->surface[i]->memory->performOperation(kIOMemoryIncoherentIOStore,
+                 0,ctx->mappedBytes[i])!=kIOReturnSuccess) {
+@@ -142,13 +173,15 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+         return kAS1SubmitInvalid;
+     }
+     A5G3DAS1SubmitStatus status=kAS1SubmitCompleted;
+-    if (!clear) status=a5g3d_as1_run_job(ctx,gpu,1,
++    if (!clear && mode!=kAS1NativeFragment) status=a5g3d_as1_run_job(ctx,gpu,1,
+         r.vertexOffset,out,&out->tilerFence,&started,r.tilerOffset,200000,
+         chain==1?A5NativePreloadOffset:UINT32_MAX,true,false);
+-    if (status==kAS1SubmitCompleted && !clear && !a5g3d_as1_native_shrink(ctx,r))
++    if (status==kAS1SubmitCompleted && mode==kAS1NativeFull && !clear && !a5g3d_as1_native_shrink(ctx,r))
++        status=kAS1SubmitIOError;
++    if (status==kAS1SubmitCompleted && mode==kAS1NativeTiler && !a5g3d_as1_native_rect(ctx,r,rect))
+         status=kAS1SubmitIOError;
+     const uint64_t tilerEnd=mach_absolute_time();
+-    if (status==kAS1SubmitCompleted)
++    if (status==kAS1SubmitCompleted && mode!=kAS1NativeTiler)
+         status=a5g3d_as1_run_job(ctx,gpu,0,r.fragmentOffset,out,
+             &out->fragmentFence,&started,0,200000,UINT32_MAX,true,!clear);
+     const uint64_t jobsEnd=mach_absolute_time();
+@@ -196,7 +229,7 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+             ++pixelReports;
+         }
+     }
+-    if (status==kAS1SubmitCompleted){
++    if (status==kAS1SubmitCompleted && mode!=kAS1NativeTiler){
+         for(unsigned i=0;i<kAS1Slots;i++)if(writes&(1u<<i))sweet_surface_did_write(ctx->surface[i]);
+         ctx->completedFence=out->fragmentFence;
+     }
+@@ -224,25 +257,74 @@ A5G3DAS1SubmitStatus a5g3d_as1_submit_native(A5G3DAS1Context *ctx,
+ /* Stable mapping epoch for at most eight snapshots; each item validates its
+  * own resource tokens and physical uses. Host aliases
+  * are cleaned once, GPU jobs run in order, and CPU aliases reconcile at end. */
++bool a5g3d_as1_pass_enabled()
++{
++    static int cached=-1;
++    if (cached<0) { int v=0; cached=PE_parse_boot_argn("j5passmerge",&v,sizeof(v)) && v==1; }
++    return cached==1;
++}
++/* j5y17lte merged render passes (A5NativePassCapability): item i lives in
++ * job slot i. A leader runs its vertex/tiler chain (with the preload); each
++ * following follower (same written surface) runs only its vertex/tiler chain
++ * into the leader's tiler context; then the leader's single fragment job
++ * shades the union of their tiles, so the target is loaded and written back
++ * once for the whole group instead of once per draw. */
+ void a5g3d_as1_submit_native_batch(A5G3DAS1Context*ctx,const uint8_t*items,
+  const A5NativePhysicalUse*uses,unsigned count,uint32_t reads,uint32_t writes,uint32_t buffers,A5NativeBatchResult*out){
+  IOLock*lock=a5g3d_as1_lock();IOLockLock(lock);
+  out->count=count;out->completedCount=0;out->status=kAS1SubmitInvalid;
+  if(!ctx||gAS1Owner!=ctx||ctx->poisoned||!ctx->installed||!count||count>A5NativeBatchMax){IOLockUnlock(lock);return;}
++ const bool passes=a5g3d_as1_pass_enabled();
+  uint32_t doneWrites=0;
+- for(unsigned i=0;i<count;i++){
++ int leader=-1;int group[4]={0,0,0,0};uint32_t groupWrites=0;unsigned groupItems=0;
++ A5NativeSubmitRequest leaderRequest={};
++ static unsigned groupReports=0;
++ /* Run the open group's single fragment job; true on success. */
++ auto finish=[&](unsigned end)->bool{
++  if(leader<0)return true;
++  A5G3DAS1Completion completion={};
++  ctx->jobBase=(uint32_t)leader*kAS1JobBytes;
++  A5G3DAS1SubmitStatus status=a5g3d_as1_native_apply(ctx,leaderRequest,group,groupItems)?
++   a5g3d_as1_submit_native_locked(ctx,leaderRequest,items+(unsigned)leader*(sizeof(leaderRequest)+A5NativeJobBytes)+sizeof(leaderRequest),
++    uses[leader].reads,groupWrites,uses[leader].buffers,&completion,0,0,false,(uint32_t)leader,kAS1NativeFragment):kAS1SubmitIOError;
++  if(++groupReports<=32||!(groupReports&255))IOLog("A5XELTE G3D pass: draws=%u tiles %d,%d..%d,%d status=%u fragment_us=%u\n",
++   groupItems,group[0],group[1],group[2],group[3],status,A5NativeJobFragmentUS(completion.timing));
++  for(unsigned k=(unsigned)leader;k<end;k++){
++   out->items[k].status=status;
++   if(status==kAS1SubmitCompleted)out->items[k].fragmentFence=completion.fragmentFence;
++  }
++  if(status==kAS1SubmitCompleted){
++   out->items[leader].reserved=A5NativeJobTiming(A5NativeJobTilerUS(out->items[leader].reserved),
++    A5NativeJobFragmentUS(completion.timing));
++   doneWrites|=groupWrites;out->completedCount=end;
++  }
++  out->status=status;leader=-1;groupItems=0;groupWrites=0;
++  return status==kAS1SubmitCompleted;
++ };
++ bool ok=true;
++ for(unsigned i=0;i<count&&ok;i++){
+   A5NativeSubmitRequest r;memcpy(&r,items+i*(sizeof(r)+A5NativeJobBytes),sizeof(r));
+   const uint32_t itemReads=uses[i].reads,itemWrites=uses[i].writes,itemBuffers=uses[i].buffers;
+-  A5G3DAS1Completion completion={};
++  const uint32_t role=passes?uses[i].role:0;
++  if(role!=2 && !(ok=finish(i)))break;
++  if(role==2 && (leader<0 || itemWrites!=groupWrites)){out->status=kAS1SubmitInvalid;ok=false;break;}
++  A5G3DAS1Completion completion={};int rect[4]={0,0,0,0};
+   A5G3DAS1SubmitStatus status=a5g3d_as1_submit_native_locked(ctx,r,
+    items+i*(sizeof(r)+A5NativeJobBytes)+sizeof(r),itemReads,itemWrites,itemBuffers,&completion,
+-   i?0:(reads|writes),i?0:buffers,false);
++   i?0:(reads|writes),i?0:buffers,false,passes?i:0,role?kAS1NativeTiler:kAS1NativeFull,role?rect:nullptr);
+   out->items[i].header={1,sizeof(A5NativeSubmitResult),0,0};out->items[i].status=status;
+   out->items[i].tilerFence=completion.tilerFence;out->items[i].fragmentFence=completion.fragmentFence;
+   out->items[i].reserved=completion.timing; /* A5NativeTimingCapability */
+-  out->status=status;if(status!=kAS1SubmitCompleted)break;
+-  doneWrites|=itemWrites;++out->completedCount;
++  out->status=status;if(status!=kAS1SubmitCompleted){ok=false;break;}
++  if(role==1){leader=(int)i;leaderRequest=r;groupWrites=itemWrites;groupItems=1;memcpy(group,rect,sizeof(group));}
++  else if(role==2){
++   ++groupItems;
++   if(rect[0]<group[0])group[0]=rect[0];if(rect[1]<group[1])group[1]=rect[1];
++   if(rect[2]>group[2])group[2]=rect[2];if(rect[3]>group[3])group[3]=rect[3];
++  }else{doneWrites|=itemWrites;++out->completedCount;}
+  }
++ if(ok)finish(count);
++ ctx->jobBase=0;
+  const uint64_t flushBegin=mach_absolute_time();
+  if(out->status==kAS1SubmitCompleted||out->status==kAS1SubmitInvalid||out->status==kAS1SubmitBusy){
+   for(unsigned i=0;i<kAS1Slots;i++)if(doneWrites&(1u<<i)){

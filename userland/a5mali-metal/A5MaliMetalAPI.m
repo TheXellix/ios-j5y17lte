@@ -1128,7 +1128,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
         A5RuntimeImage destination={0};
         if(!A5MaliRuntimeImageForTexture(target,0,target.privateSurface,&s,A5MaliWrite,&destination))
             return kIOReturnBadArgument;
-        A5RuntimeClear clear={.descriptorGPUVA=mapped.jobVA,.destination=destination,
+        unsigned jobSlot=0,leaderSlot=0;int follower=0;
+        kr=A5MaliNativeSlot(client,mapped.flags,NULL,0,&jobSlot,&leaderSlot,&follower);if(kr)return kr;
+        A5RuntimeClear clear={.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes,.destination=destination,
             .color={color.red,color.green,color.blue,color.alpha}};
         NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
         int encoded=A5MaliEncodeRuntimeClear(&clear,jobs.mutableBytes,jobs.length);
@@ -1735,7 +1737,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
         logNativePhase(diagnosticID,"blur-query17",profile->profileID,result);
         if(result)return result;
         A5MaliMetalTexture *images[2]={source,destination};
-        A5RuntimeDraw draw={.profile=profile,.descriptorGPUVA=mapped.jobVA,.sourceSampler=sourceSampler,
+        unsigned jobSlot=0,leaderSlot=0;int follower=0;
+        {kern_return_t slotKR=A5MaliNativeSlot(client,mapped.flags,NULL,0,&jobSlot,&leaderSlot,&follower);if(slotKR)return slotKR;}
+        A5RuntimeDraw draw={.profile=profile,.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes,.sourceSampler=sourceSampler,
             .vertexCount=(uint32_t)submittedVertexCount,
             .primitive=primitiveType==MTLPrimitiveTypeTriangle?A5RuntimeTriangle:A5RuntimeTriangleStrip,
             .blend=sourceOver?A5RuntimeBlendPremultipliedSourceOver:A5RuntimeBlendCopy,
@@ -2333,6 +2337,16 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     if(!s.gpuVA||s.bytes<A5RuntimeTLSBytes)return kIOReturnNoResources;
                     command.draw.threadStorage=(A5RuntimeBuffer){s.gpuVA,s.bytes,0,NULL};
                 }
+                /* j5y17lte merged render passes: job slot and pass role. */
+                {const A5RuntimeImage *target=&command.colorAttachments[pass];
+                 A5MaliNativePassKey key={target->gpuVA,target->metalPixelFormat,target->width,target->height};
+                 int eligible=!path&&profile->passCount==1&&tlsIndex<0&&
+                    !profile->passes[pass].vertex.tlsBytes&&!profile->passes[pass].fragment.tlsBytes&&
+                    command.draw.vertexCount<=64&&command.draw.indexCount<=96;
+                 unsigned jobSlot=0,leaderSlot=0;int follower=0;
+                 kr=A5MaliNativeSlot(client,mapped.flags,&key,eligible,&jobSlot,&leaderSlot,&follower);if(kr)return kr;
+                 command.draw.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes;
+                 command.draw.passFramebufferVA=follower?mapped.jobVA+(uint64_t)leaderSlot*A5NativeJobBytes+A5RuntimeMiscFramebufferOffset:0;}
                 uint64_t t1=A5MaliWallUS();
                 NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
                 uint64_t t2=A5MaliWallUS();A5J5StatAdd(A5J5StatAllocUS,A5MaliElapsedUS(t1,t2));

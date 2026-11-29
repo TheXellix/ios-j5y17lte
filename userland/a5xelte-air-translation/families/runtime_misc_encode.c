@@ -36,6 +36,7 @@ enum { ARENA=0x20000,ARENA_END=0x30000 };
  * borrow16KiB from the input arena. All five planes for1600 vertices then
  * fit in80KiB, without changing the kernel's fixed256KiB job ABI. */
 enum { LARGE_POS=0x2c000 };
+_Static_assert(FB==A5RuntimeMiscFramebufferOffset,"merged-pass leader framebuffer offset");
 _Static_assert(LARGE_POS+50*A5RuntimeMiscMaxVertices<=SIZE,"large dual UV");
 static unsigned aligned_plane(unsigned size){return (size+63u)&~63u;}
 static unsigned position_offset(const A5RuntimeDraw*r){return r->vertexCount>A5RuntimeMiscCompactVertices?LARGE_POS:POS;}
@@ -810,7 +811,8 @@ static void jobs(uint8_t*d,uint64_t VA,const A5RuntimeDraw*r,uint64_t indexVA){
  }
  /* Released Panfrost selects the line provoking vertex in DRAW rather than
   * PRIMITIVE; triangles keep their existing zero/default selection. */
- pan_pack((struct mali_draw_packed*)(d+0x140),DRAW,c){c.position=VA+position_offset(r);c.flat_shading_vertex=r->primitive==A5RuntimeLine||r->primitive==A5RuntimeLineStrip;c.viewport=VA+VIEWPORT;c.varyings=VA+FS_VARY;c.varying_buffers=VA+FS_VARY_BUFS;c.uniform_buffers=VA+FS_UBOS;c.textures=VA+TEX_TABLE;c.samplers=VA+SAMPLERS;c.state=VA+FS_RSD;c.fbd=a5_fbd_ptr_v5(VA+FB);}
+ pan_pack((struct mali_draw_packed*)(d+0x140),DRAW,c){c.position=VA+position_offset(r);c.flat_shading_vertex=r->primitive==A5RuntimeLine||r->primitive==A5RuntimeLineStrip;c.viewport=VA+VIEWPORT;c.varyings=VA+FS_VARY;c.varying_buffers=VA+FS_VARY_BUFS;c.uniform_buffers=VA+FS_UBOS;c.textures=VA+TEX_TABLE;c.samplers=VA+SAMPLERS;c.state=VA+FS_RSD;
+  c.fbd=a5_fbd_ptr_v5(r->passFramebufferVA?r->passFramebufferVA:VA+FB);}
  pan_pack((struct mali_primitive_size_packed*)(d+0x1b8),PRIMITIVE_SIZE,c){c.fixed_sized=1;}
  pan_pack((struct mali_viewport_packed*)(d+VIEWPORT),VIEWPORT,c){c.scissor_minimum_x=r->scissorX;c.scissor_minimum_y=r->scissorY;c.scissor_maximum_x=r->scissorX+r->scissorWidth-1;c.scissor_maximum_y=r->scissorY+r->scissorHeight-1;}
  pan_pack((struct mali_job_header_packed*)(d+0x200),JOB_HEADER,c){c.type=MALI_JOB_TYPE_FRAGMENT;c.index=3;c.enable_texture_mapper=true;}
@@ -959,10 +961,13 @@ static int encode(const A5RuntimeMiscDraw*m,uint8_t*d){
   }
   MALI_DRAW_pack((struct mali_draw_packed*)(d+0x140),&draw);
  }
- if(nativePreload)return A5RuntimeOK;
+ /* A merged-pass follower draws into the leader's preloaded tiles. */
+ if(nativePreload||r->passFramebufferVA)return A5RuntimeOK;
  return a5_runtime_preload(d,r->descriptorGPUVA,&m->colorAttachments[pass->logicalTarget]);
 }
 int A5MaliEncodeRuntimeMiscPass(const A5RuntimeMiscDraw*m,void*out,size_t n){
  if(!out||n!=SIZE)return A5RuntimeInvalid;memset(out,0,n);
+ if(m&&m->draw.passFramebufferVA&&((m->draw.passFramebufferVA&63)||m->draw.passFramebufferVA==m->draw.descriptorGPUVA+FB))
+  return A5RuntimeInvalid;
  int rc=m?encode(m,out):A5RuntimeInvalid;if(rc)memset(out,0,n);return rc;
 }

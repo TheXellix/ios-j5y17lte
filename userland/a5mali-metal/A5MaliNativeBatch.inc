@@ -12,6 +12,8 @@ typedef struct {
  uint64_t queryUS,transportUS,uploadUS,submitUS;
  uint64_t stagedBytes;
  char labels[A5NativeBatchMax][160];
+ /* Merged passes: role/key of the last appended item, open group. */
+ unsigned lastRole,groupLeader,groupCount;A5MaliNativePassKey lastKey;
 } A5NativeBatchSession;
 static _Thread_local A5NativeBatchSession *nativeBatch;
 /* j5y17lte: send only the nonzero ranges of each 256 KiB job when the kernel
@@ -21,6 +23,9 @@ int a5j5CompactDisabled=-1;
 _Atomic uint64_t a5j5Stats[A5J5StatCount];
 _Atomic uint64_t a5j5StatsSecond;
 static _Thread_local char nativeDrawLabel[160];
+/* Set by A5MaliNativeSlot for the next A5MaliSubmitNative on this thread. */
+static _Thread_local int nativeSlotArmed;static _Thread_local unsigned nativeNextSlot,nativeNextRole;
+static _Thread_local A5MaliNativePassKey nativeNextKey;
 void A5MaliSetNativeDrawLabel(const char *label){
  if(!label)label="";strlcpy(nativeDrawLabel,label,sizeof(nativeDrawLabel));
 }
@@ -73,7 +78,7 @@ static kern_return_t a5NativeArenaUpload(A5NativeBatchSession*s){
 }
 static kern_return_t a5NativeBatchFlush(void){
  A5NativeBatchSession*s=nativeBatch;if(!s||!s->count)return s?s->error:KERN_SUCCESS;
- unsigned count=s->count;s->count=0;
+ unsigned count=s->count;s->count=0;s->lastRole=0;s->groupCount=0;
  size_t bytes=sizeof(A5NativeBatchRequest)+count*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes);
  A5NativeBatchRequest h={{1,(uint32_t)bytes,0,0},count,0};memcpy(s->packet,&h,sizeof(h));
  if(a5j5CompactDisabled<0)a5j5CompactDisabled=getenv("A5J5_NO_COMPACT")!=NULL;
@@ -113,12 +118,17 @@ static kern_return_t a5NativeBatchFlush(void){
  }
  if(kr){if(kr==kIOReturnNotReady||kr==kIOReturnNotFound||kr==kIOReturnNoResources||kr==kIOReturnBadArgument)submissionMayBeActive=0;return s->error=kr;}
  if(size!=sizeof(r)||r.header.version!=1||r.header.size!=sizeof(r)||r.header.reserved0||r.header.reserved1||r.count!=count||r.reserved||r.completedCount>count||r.status>5||(!r.status&&r.completedCount!=count)||(r.status&&r.completedCount==count))return s->error=kIOReturnIOError;
- uint64_t previous=s->last.fragmentFence;
+ uint64_t previous=s->last.fragmentFence,previousTiler=s->last.tilerFence;
  for(unsigned i=0;i<r.completedCount;i++){
   A5NativeSubmitRequest q;memcpy(&q,s->packet+sizeof(h)+i*(sizeof(q)+A5NativeJobBytes),sizeof(q));
   A5NativeSubmitResult *v=&r.items[i];
-  if(v->header.version!=1||v->header.size!=sizeof(*v)||v->header.reserved0||v->header.reserved1||v->status||(v->reserved&&!(s->client->gpuCommandsSupported&A5NativeTimingCapability))||!v->fragmentFence||v->fragmentFence<=previous||(q.profileID==0?v->tilerFence!=0:(!v->tilerFence||v->tilerFence<=previous||v->fragmentFence<=v->tilerFence)))return s->error=kIOReturnIOError;
-  s->last=(A5MaliFence){v->tilerFence,v->fragmentFence};previous=v->fragmentFence;
+  /* j5y17lte: the draws of one merged pass share its fragment fence. */
+  const int grouped=q.header.reserved0!=0;
+  if(v->header.version!=1||v->header.size!=sizeof(*v)||v->header.reserved0||v->header.reserved1||v->status||(v->reserved&&!(s->client->gpuCommandsSupported&A5NativeTimingCapability))||!v->fragmentFence||
+     (grouped?v->fragmentFence<previous:v->fragmentFence<=previous)||
+     (q.profileID==0?v->tilerFence!=0:(!v->tilerFence||v->tilerFence<=previousTiler||v->tilerFence<=(grouped?0:previous)||v->fragmentFence<=v->tilerFence)))return s->error=kIOReturnIOError;
+  s->last=(A5MaliFence){v->tilerFence?v->tilerFence:s->last.tilerFence,v->fragmentFence};previous=v->fragmentFence;
+  if(v->tilerFence)previousTiler=v->tilerFence;
  }
  /* j5y17lte: per-draw GPU time (A5NativeTimingCapability), bounded log. */
  if(s->client->gpuCommandsSupported&A5NativeTimingCapability){static unsigned drawReports;
@@ -214,9 +224,39 @@ static kern_return_t a5NativeBatchAppend(const A5NativeSubmitRequest*q,const voi
   if(s->count==A5NativeBatchMax||!A5NativeSameEpoch(&first,q)){
    if(s->count==A5NativeBatchMax)++s->capacityFlushes;else ++s->mappingBarriers;
    kern_return_t kr=a5NativeBatchFlush();if(kr)return kr;}}
+ unsigned role=nativeSlotArmed?nativeNextRole:0;
+ if(nativeSlotArmed&&nativeNextSlot!=s->count){nativeSlotArmed=0;return s->error=kIOReturnBadArgument;}
+ if(!nativeSlotArmed&&(s->client->gpuCommandsSupported&A5NativePassCapability)&&s->count)
+  {nativeSlotArmed=0;return s->error=kIOReturnBadArgument;} /* encoded for slot 0 */
+ nativeSlotArmed=0;
  size_t offset=sizeof(A5NativeBatchRequest)+s->count*(sizeof(*q)+A5NativeJobBytes);
  memcpy(s->packet+offset,q,sizeof(*q));memcpy(s->packet+offset+sizeof(*q),jobs,A5NativeJobBytes);
+ ((A5NativeSubmitRequest*)(void*)(s->packet+offset))->header.reserved0=role;
+ if(role==A5NativePassLeader){s->groupLeader=s->count;s->groupCount=1;s->lastKey=nativeNextKey;}
+ else if(role==A5NativePassFollower)++s->groupCount;
+ s->lastRole=role;
  strlcpy(s->labels[s->count],nativeDrawLabel,sizeof(s->labels[0]));nativeDrawLabel[0]=0;++s->count;s->accepted=1;s->awaitingUploadSubmit=0;return KERN_SUCCESS;
+}
+kern_return_t A5MaliNativeSlot(A5MaliClient *c,uint32_t epoch,const A5MaliNativePassKey *key,
+ int eligible,unsigned *slot,unsigned *leaderSlot,int *follower){
+ *slot=0;*leaderSlot=0;*follower=0;nativeSlotArmed=0;
+ A5NativeBatchSession*s=nativeBatch;
+ if(!s||s->client!=c||!(c->gpuCommandsSupported&A5NativePassCapability))return KERN_SUCCESS;
+ if(s->error)return s->error;
+ if(s->count){A5NativeSubmitRequest first;memcpy(&first,s->packet+sizeof(A5NativeBatchRequest),sizeof(first));
+  if(s->count==A5NativeBatchMax||first.mappingEpoch!=epoch){
+   if(s->count==A5NativeBatchMax)++s->capacityFlushes;else ++s->mappingBarriers;
+   kern_return_t kr=a5NativeBatchFlush();if(kr)return kr;}}
+ static int passOff=-1;if(passOff<0)passOff=getenv("A5J5_NO_PASS")!=NULL;
+ unsigned role=0;
+ if(eligible&&key&&!passOff){
+  if(s->count&&s->lastRole&&s->groupCount<A5NativeBatchMax&&!memcmp(&s->lastKey,key,sizeof(*key))){
+   role=A5NativePassFollower;*leaderSlot=s->groupLeader;*follower=1;
+  }else role=A5NativePassLeader;
+  nativeNextKey=*key;
+ }
+ *slot=s->count;nativeNextSlot=s->count;nativeNextRole=role;nativeSlotArmed=1;
+ return KERN_SUCCESS;
 }
 int A5MaliNativeBatchAccepted(A5MaliClient*c){return nativeBatch&&nativeBatch->client==c&&nativeBatch->accepted;}
 static void a5NativeArenaQuarantine(A5NativeBatchSession*s,uint64_t handle){

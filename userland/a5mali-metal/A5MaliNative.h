@@ -24,6 +24,15 @@ kern_return_t A5MaliBeginNativeBatch(A5MaliClient *);
 kern_return_t A5MaliEndNativeBatch(A5MaliClient *,int commit,A5MaliFence *);
 /* j5y17lte: diagnostic label of the next submitted native job (copied). */
 void A5MaliSetNativeDrawLabel(const char *label);
+/* j5y17lte merged render passes (A5NativePassCapability). Call after the
+ * draw's Query17 and before encoding it: returns the job slot the next
+ * A5MaliSubmitNative will take (flushing first when it cannot join the
+ * batch) and whether it continues the open pass on the same target, then
+ * leaderSlot names the slot whose framebuffer descriptor it must tile into.
+ * Without the capability or a batch: slot 0, no pass. */
+typedef struct { uint64_t target; uint32_t format,width,height; } A5MaliNativePassKey;
+kern_return_t A5MaliNativeSlot(A5MaliClient *c,uint32_t epoch,const A5MaliNativePassKey *key,
+    int eligible,unsigned *slot,unsigned *leaderSlot,int *follower);
 int A5MaliNativeBatchAccepted(A5MaliClient *);
 typedef struct {
     const void *bytes;

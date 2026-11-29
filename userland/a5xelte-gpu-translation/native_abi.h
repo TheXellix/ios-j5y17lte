@@ -21,7 +21,14 @@ enum { A5NativeQuerySelector=17, A5NativeSubmitSelector=18,
        A5NativeStableQueryCapability=512, A5NativeQueryStable=1,
        /* j5y17lte: Batch20 results carry each job's GPU time in
         * SubmitResult.reserved (A5NativeJobTiming). */
-       A5NativeTimingCapability=1024 };
+       A5NativeTimingCapability=1024,
+       /* j5y17lte merged render passes (kernel boot-arg j5passmerge=1): every
+        * Batch20 item i is encoded for job slot i (A5NativeJobVA + i *
+        * A5NativeJobBytes); SubmitRequest.header.reserved0 is its role. A
+        * leader runs vertex/tiler; followers (same written surface, their
+        * tiler pointed at the leader's framebuffer descriptor, no preload)
+        * add primitives to it; one fragment job of the leader shades all. */
+       A5NativePassCapability=2048, A5NativePassLeader=1, A5NativePassFollower=2 };
 typedef struct { uint32_t version,size,reserved0,reserved1; } A5NativeHeader;
 typedef struct {
     A5NativeHeader header;
