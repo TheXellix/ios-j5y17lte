@@ -171,14 +171,16 @@ static inline unsigned a5_flat_size(unsigned w,unsigned h,unsigned mask,unsigned
 static inline unsigned
 a5_fb_v5_flat_tiler(A5FbV5 *f, uint64_t polygon, unsigned bytes)
 {
-   unsigned best=0,bestBins=~0u;
+   unsigned best=0,bestBins=0;
    if (a5_tiler_bin_override && a5_tiler_bin_override!=0x1c7u) best=a5_tiler_bin_override;
    else if (!a5_tiler_bin_override)
       for (unsigned ew=1;ew<=7;ew++) for (unsigned eh=1;eh<=7;eh++) {
+         if (ew>eh+1 || eh>ew+1) continue; /* about square bins */
          unsigned mask=ew|(eh<<6);
          unsigned header=a5_flat_size(f->width,f->height,mask,8),full=a5_flat_size(f->width,f->height,mask,0x200);
          unsigned tw=8u<<ew,th=8u<<eh,bins=((f->width+tw-1)/tw)*((f->height+th-1)/th);
-         if (header+full<=bytes && bins<bestBins) { best=mask; bestBins=bins; }
+         /* Finest fit: the most bins (fewest primitives per tile). */
+         if (header+full<=bytes && bins>bestBins) { best=mask; bestBins=bins; }
       }
    if (!best) return 0;
    unsigned header=a5_flat_size(f->width,f->height,best,8),full=a5_flat_size(f->width,f->height,best,0x200);
