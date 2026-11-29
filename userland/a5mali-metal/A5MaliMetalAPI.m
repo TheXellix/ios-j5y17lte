@@ -93,6 +93,16 @@ long a5j5BootArg(const char *name,long fallback)
     }
     return fallback;
 }
+/* j5y17lte: one reusable 256 KiB job buffer per thread. Every encoder
+ * zeroes all of it first and A5MaliSubmitNative copies it into the batch
+ * packet, so a fresh calloc per draw only cost 64 page faults and an munmap
+ * (bE: ~0.85 ms of encode per draw). */
+NSMutableData *a5j5JobScratch(void)
+{
+    static _Thread_local void *kept;
+    if(!kept){NSMutableData *d=[NSMutableData dataWithLength:A5RuntimeJobBytes];if(d)kept=(__bridge_retained void *)d;}
+    return kept?(__bridge NSMutableData *)kept:[NSMutableData dataWithLength:A5RuntimeJobBytes];
+}
 extern unsigned a5_tiler_bin_override;
 __attribute__((constructor)) static void a5j5BootArgSwitches(void)
 {
@@ -1151,7 +1161,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
         kr=A5MaliNativeSlot(client,mapped.flags,NULL,0,&jobSlot,&leaderSlot,&follower);if(kr)return kr;
         A5RuntimeClear clear={.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes,.destination=destination,
             .color={color.red,color.green,color.blue,color.alpha}};
-        NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
+        NSMutableData *jobs=a5j5JobScratch();
         int encoded=A5MaliEncodeRuntimeClear(&clear,jobs.mutableBytes,jobs.length);
         logNativePhase(diagnosticID,"clear-emitter",0,encoded);
         if(encoded)return encoded==A5RuntimeUnsupported?kIOReturnUnsupported:kIOReturnBadArgument;
@@ -1805,7 +1815,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 if(stage)draw.fragmentBuffers[slot.unsignedIntegerValue]=native;
                 else draw.vertexBuffers[slot.unsignedIntegerValue]=native;
             }
-        NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
+        NSMutableData *jobs=a5j5JobScratch();
         int encoded=A5MaliEncodeRuntimeDraw(&draw,jobs.mutableBytes,jobs.length);
         logNativePhase(diagnosticID,"blur-emitter",profile->profileID,encoded);
         /* Keep commit snapshots alive through descriptor upload and the
@@ -2289,6 +2299,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 uint64_t t0=A5MaliWallUS();
                 A5NativeQueryResult mapped={0};kern_return_t kr=A5MaliQueryNative(client,&query,&mapped);
                 A5J5StatAdd(A5J5StatQueryUS,A5MaliElapsedUS(t0,A5MaliWallUS()));
+                uint64_t tDesc=A5MaliWallUS();
                 logNativePhase(diagnosticID,path?"path-query17":"misc-query17",profile->profileID,kr);if(kr)return kr;
                 command.draw.descriptorGPUVA=mapped.jobVA;command.passIndex=pass;
                 for(NSUInteger i=0;i<mappedImages.count;++i){
@@ -2356,6 +2367,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     if(!s.gpuVA||s.bytes<A5RuntimeTLSBytes)return kIOReturnNoResources;
                     command.draw.threadStorage=(A5RuntimeBuffer){s.gpuVA,s.bytes,0,NULL};
                 }
+                A5J5StatAdd(A5J5StatPrepDescUS,A5MaliElapsedUS(tDesc,A5MaliWallUS()));
                 /* j5y17lte merged render passes: job slot and pass role. */
                 {const A5RuntimeImage *target=&command.colorAttachments[pass];
                  A5MaliNativePassKey key={target->gpuVA,target->metalPixelFormat,target->width,target->height};
@@ -2367,7 +2379,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                  command.draw.descriptorGPUVA=mapped.jobVA+(uint64_t)jobSlot*A5NativeJobBytes;
                  command.draw.passFramebufferVA=follower?mapped.jobVA+(uint64_t)leaderSlot*A5NativeJobBytes+A5RuntimeMiscFramebufferOffset:0;}
                 uint64_t t1=A5MaliWallUS();
-                NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
+                NSMutableData *jobs=a5j5JobScratch();
                 uint64_t t2=A5MaliWallUS();A5J5StatAdd(A5J5StatAllocUS,A5MaliElapsedUS(t1,t2));
                 int encoded;
                 if(path){
@@ -2415,7 +2427,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
             }
             return KERN_SUCCESS;
         };
+        uint64_t blockBegin=A5MaliWallUS();
         kern_return_t result=execute();
+        A5J5StatAdd(A5J5StatPrepTotalUS,A5MaliElapsedUS(blockBegin,A5MaliWallUS()));
         for(NSNumber *handle in temporaryHandles){
             kern_return_t released=A5MaliReleaseNativeBuffer(client,handle.unsignedLongLongValue);
             if(released){

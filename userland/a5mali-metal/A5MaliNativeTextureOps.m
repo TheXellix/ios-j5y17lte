@@ -5,6 +5,8 @@
 #import "A5MaliNativeTextureOps.h"
 #include "../a5xelte-air-translation/families/runtime_resource_ops.h"
 #include <stdatomic.h>
+@class NSMutableData;
+NSMutableData *a5j5JobScratch(void);
 #include <stdio.h>
 #if __has_include("A5MaliCompiledRegistryData.inc") || defined(A5_MALI_REQUIRE_COMPILED_REGISTRY)
 #define A5_NATIVE_TEXTURE_OPS 1
@@ -128,7 +130,7 @@ static BOOL encode(A5MaliCommandBuffer *commands,A5MaliMetalTexture *src,
         if(!A5MaliRuntimeImageForTexture(src,sl,source,&mapped.surfaces[0],A5MaliRead,&op.source)||
             !A5MaliRuntimeImageForTexture(dst,dl,destination,&mapped.surfaces[1],A5MaliRead|A5MaliWrite,&op.destination))
             return kIOReturnBadArgument;
-        NSMutableData *jobs=[NSMutableData dataWithLength:A5RuntimeJobBytes];
+        NSMutableData *jobs=a5j5JobScratch();
         int emitted=A5MaliEncodeRuntimeResourceOp(&op,jobs.mutableBytes,jobs.length);
         resourcePhase(operation,"emitter",emitted);
         if(emitted)return emitted==A5RuntimeUnsupported?kIOReturnUnsupported:kIOReturnBadArgument;
