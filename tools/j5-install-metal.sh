@@ -154,6 +154,23 @@ PY2
 	echo "mobile $ax" >> "$stage/owners"
 fi
 
+# Optional J5_LSDB=DIR: LaunchServices databases (*.csstore) and
+# LastBuildInfo.plist saved from a phone that already registered the same
+# apps, so the first boot of the flashed image need not rebuild them (~5 min).
+if [ -n "${J5_LSDB:-}" ]; then
+	echo "== launchservices database from $J5_LSDB"
+	ls=/private/var/mobile/Containers/Data/InternalDaemon/F13C62BE-FBCF-4910-8C38-699A9567EF3E/Library/Caches
+	install -d -m 0755 "$root$ls"
+	for f in "$J5_LSDB"/*.csstore; do
+		install -m 0600 "$f" "$root$ls/$(basename "$f")"
+		echo "mobile $ls/$(basename "$f")" >> "$stage/owners"
+	done
+	if [ -f "$J5_LSDB/LastBuildInfo.plist" ]; then
+		install -d -m 0755 "$root/private/var/installd/Library/MobileInstallation"
+		install -m 0644 "$J5_LSDB/LastBuildInfo.plist" "$root/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist"
+	fi
+fi
+
 # Replace whole trees; compiler publications (also failures) belong to the
 # previous compiler, so pending requests are compiled again.
 cat > "$stage/delete" <<'EOF'
@@ -162,6 +179,32 @@ cat > "$stage/delete" <<'EOF'
 /private/var/tmp/a5mali-shader-compiled
 /private/var/db/a5shader-cache
 EOF
+# Optional J5_EXT_UNSIGNED=1: ExtensionKit checks the signature of
+# /System/Library/xpc/extensions.plist through the AppleMobileFileIntegrity
+# IOService, which this kernel lacks ("Unable to find AMFI"), so the
+# extension-point catalog is empty and installd ignores every system appex,
+# the PosterBoard wallpaper providers included. Turn the check off and drop
+# the LaunchServices database so the appexes are registered again.
+if [ "${J5_EXT_UNSIGNED:-0}" = 1 ]; then
+	echo "== extensionkit: enforce_xpc_cache_code_signing off"
+	ek=/System/Library/FeatureFlags/Domain/ExtensionKit.plist
+	python3 "$hfs" "$img" get "$ek" "$tmp/ek.plist"
+	install -d -m 0755 "$root$(dirname "$ek")" "$root/private/var/preferences/FeatureFlags/Domain"
+	python3 - "$tmp/ek.plist" "$root$ek" "$root/private/var/preferences/FeatureFlags/Domain/ExtensionKit.plist" <<'PY3'
+import plistlib, sys
+flags = plistlib.loads(open(sys.argv[1], 'rb').read())
+flags['enforce_xpc_cache_code_signing'] = {'Enabled': False}
+open(sys.argv[2], 'wb').write(plistlib.dumps(flags))
+open(sys.argv[3], 'wb').write(plistlib.dumps({'enforce_xpc_cache_code_signing': {'Enabled': False}}))
+print('ExtensionKit flags: %d keys, code signing enforcement off' % len(flags))
+PY3
+	chmod 0644 "$root$ek" "$root/private/var/preferences/FeatureFlags/Domain/ExtensionKit.plist"
+	lsc=/private/var/mobile/Containers/Data/InternalDaemon/F13C62BE-FBCF-4910-8C38-699A9567EF3E/Library/Caches
+	cat >> "$stage/delete" <<EOF2
+$lsc/com.apple.LaunchServices-4035-v2.csstore
+$lsc/SystemDataOnly-com.apple.LaunchServices-4035-v2.csstore
+EOF2
+fi
 rm -rf "$tmp"
 sudo -n "$helper" "$img" "$stage"
 echo "installed; now flash: $here/tools/j5-flash-userdata.sh --changed $img"
