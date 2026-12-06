@@ -423,10 +423,11 @@ static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadA
 }
 unsigned A5J5Variant(void){
  static int pinned=-2;
- /* bAA: variant 0 won (0.64 vs 1.30 ms/draw); rotation only with A5J5_VARIANTS=1. */
- if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_VARIANTS")?-1:0;}
+ /* bAD: 0 = arena memo (bAA winner); 1 = also stage NoCopy textures >= 256 KiB
+  * in IOSurfaces. Rotates every 120 s; A5J5_NO_VARIANTS=1 pins 0. */
+ if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_NO_VARIANTS")?0:-1;}
  if(pinned>=0)return (unsigned)pinned;
- return (unsigned)((A5MaliWallUS()/120000000u)%3u);
+ return (unsigned)((A5MaliWallUS()/120000000u)%2u);
 }
 int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,const void*cpu,uint64_t*handle,uint32_t*offset){
  A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||s->error)return 0;

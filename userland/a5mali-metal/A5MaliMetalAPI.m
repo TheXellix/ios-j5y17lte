@@ -2086,8 +2086,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 /* j5y17lte: a buffer texture larger than one native buffer
                  * window (e.g. a full-resolution wallpaper) is sampled from an
                  * IOSurface copy refreshed only when its content changes. */
-                if((readImages&(1u<<i))&&backing.readyForRead&&backing.length>A5NativeBufferMax&&
-                   [backing isKindOfClass:[A5MaliSharedReadBuffer class]]){
+                if((readImages&(1u<<i))&&backing.readyForRead&&[backing isKindOfClass:[A5MaliSharedReadBuffer class]]&&
+                   (backing.length>A5NativeBufferMax||
+                    (A5J5Variant()==1&&backing.length>=0x40000&&[(A5MaliSharedReadBuffer *)backing a5NoCopy]))){
                     A5MaliSurface *staged=[(A5MaliSharedReadBuffer *)backing a5StagedSurface];
                     if(staged&&staged.resource.token){
                         query.surfaces[i]=staged.resource.token;surfaceBuffers[@(i)]=@YES;continue;
