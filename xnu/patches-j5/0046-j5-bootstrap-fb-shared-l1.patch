@@ -1,0 +1,45 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 1545d74..d669012 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -713,6 +713,32 @@ Lkernelcache_base_found:
+ 	/* Five 2 MiB blocks map the 1080x1920 scanout buffer VA=PA.
+ 	 * Its L1 index differs from isolated XNU RAM, so this uses one extra
+ 	 * bootstrap L2 page. Mark it write-combined for DECON DMA visibility. */
++	/* j5y17lte: with the 1408 MiB layout XNU RAM starts at 0x68000000, in the
++	 * same 1 GiB L1 entry as the scanout buffer. create_bootstrap_mapping
++	 * would then install a fresh L2 table over the RAM one (the kernel loses
++	 * its V=P mapping when the MMU turns on). Add the five blocks to the
++	 * existing L2 table instead; otherwise keep the separate table. */
++	MOV64	x10, 0x67000000
++	and		x11, x10, #(ARM_TT_L1_INDEX_MASK)
++	lsr		x11, x11, #(ARM_TT_L1_SHIFT)
++	ldr		x12, [x1, x11, lsl #TTE_SHIFT]
++	tbz		x12, #0, La5_fb_new_l2
++	and		x12, x12, #(ARM_TTE_TABLE_MASK)
++	and		x11, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x11, x11, #(ARM_TT_L2_SHIFT)
++	add		x12, x12, x11, lsl #TTE_SHIFT
++	mov		x13, #5
++La5_fb_shared:
++	mov		x11, #(ARM_TTE_BOOT_BLOCK)
++	bic		x11, x11, #(ARM_TTE_BLOCK_ATTRINDXMASK)
++	orr		x11, x11, #(ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB))
++	orr		x11, x11, x10
++	str		x11, [x12], #(1 << TTE_SHIFT)
++	add		x10, x10, #(ARM_TT_L2_SIZE)
++	subs	x13, x13, #1
++	b.ne	La5_fb_shared
++	b		La5_fb_done
++La5_fb_new_l2:
+ 	MOV64	x0, 0x67000000
+ 	mov		x4, x0
+ 	mov		x5, #5
+@@ -729,6 +755,7 @@ La5_fb_attr:
+ 	str		x11, [x12], #(1 << TTE_SHIFT)
+ 	subs	x13, x13, #1
+ 	b.ne	La5_fb_attr
++La5_fb_done:
+ #endif
+ 
+ #if defined(SWEET) && !defined(A5XELTE)
