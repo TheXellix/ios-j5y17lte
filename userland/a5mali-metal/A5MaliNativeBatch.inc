@@ -22,6 +22,11 @@ typedef struct {
  /* j5y17lte: items compacted at append time straight into the wire buffer
   * (wireAt bytes used; 0 = not in use). */
  uint8_t *wireBuf;size_t wireAt;
+ /* j5y17lte: buffer-texture snapshots already staged in this session's
+  * arenas (key: the backing object), reused by later draws of the commit.
+  * Cleared whenever an arena is reset or released. */
+ struct {const void *key;uint32_t length,offset;uint64_t handle;} memo[32];unsigned memoCount;
+ unsigned memoHits,memoPending,memoRetries;
  /* j5y17lte: every span the kernel reported in the current mapping epoch.
   * A span changes only with a remap, which changes the epoch, so a query
   * whose tokens are all known needs no kernel call (that call would wait
@@ -33,6 +38,7 @@ typedef struct {
   A5NativeSubmitRequest heads[A5NativeBatchMax];char labels[A5NativeBatchMax][160];} fly;
 } A5NativeBatchSession;
 static _Thread_local A5NativeBatchSession *nativeBatch;
+_Thread_local int a5j5MemoInvalidated,a5j5MemoBypass;
 /* j5y17lte: send only the nonzero ranges of each 256 KiB job when the kernel
  * advertises A5NativeCompactCapability (A5J5_NO_COMPACT=1 disables it; the
  * GPU benchmark toggles it to compare both transports). */
@@ -369,7 +375,7 @@ static kern_return_t a5NativeBatchAppend(const A5NativeSubmitRequest*q,const voi
  if(role==A5NativePassLeader){s->groupLeader=s->count;s->groupCount=1;s->lastKey=nativeNextKey;}
  else if(role==A5NativePassFollower)++s->groupCount;
  s->lastRole=role;
- strlcpy(s->labels[s->count],nativeDrawLabel,sizeof(s->labels[0]));nativeDrawLabel[0]=0;++s->count;s->accepted=1;s->awaitingUploadSubmit=0;return KERN_SUCCESS;
+ strlcpy(s->labels[s->count],nativeDrawLabel,sizeof(s->labels[0]));nativeDrawLabel[0]=0;++s->count;s->accepted=1;s->awaitingUploadSubmit=0;s->memoPending=0;return KERN_SUCCESS;
 }
 kern_return_t A5MaliNativeSlot(A5MaliClient *c,uint32_t epoch,const A5MaliNativePassKey *key,
  int eligible,unsigned *slot,unsigned *leaderSlot,int *follower){
@@ -398,6 +404,7 @@ static void a5NativeArenaQuarantine(A5NativeBatchSession*s,uint64_t handle){
  for(unsigned i=0;i<4;i++)if(!s->client->nativeUploadQuarantine[i]){s->client->nativeUploadQuarantine[i]=handle;return;}
 }
 static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadArena*a){
+ s->memoCount=0;
  if(!a->handle)return KERN_SUCCESS;
  struct {A5MaliHeader header;uint64_t handle;} request={{1,sizeof(request),0,0},a->handle};
  {kern_return_t joined=a5NativeBatchJoin(s);if(joined){a5NativeArenaQuarantine(s,a->handle);return joined;}}
@@ -405,6 +412,19 @@ static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadA
  if(!kr&&size)kr=kIOReturnIOError;
  if(kr){a5NativeArenaQuarantine(s,a->handle);return kr;}
  a->handle=0;return KERN_SUCCESS;
+}
+int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t*handle,uint32_t*offset){
+ A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||s->error)return 0;
+ static int off=-1;if(off<0)off=getenv("A5J5_NO_UPLOAD_MEMO")!=NULL;if(off||a5j5MemoBypass)return 0;
+ for(unsigned i=0;i<s->memoCount;i++)if(s->memo[i].key==key&&s->memo[i].length==length){
+  *handle=s->memo[i].handle;*offset=s->memo[i].offset;++s->memoHits;s->memoPending=1;return 1;}
+ return 0;
+}
+void A5MaliNativeUploadRemember(A5MaliClient*c,const void*key,uint32_t length,uint64_t handle,uint32_t offset){
+ A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||!handle)return;
+ unsigned i=0;for(;i<s->memoCount;i++)if(s->memo[i].key==key)break;
+ if(i==s->memoCount){if(s->memoCount==32)return;++s->memoCount;}
+ s->memo[i].key=key;s->memo[i].length=length;s->memo[i].handle=handle;s->memo[i].offset=offset;
 }
 kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
  const A5MaliNativeUploadPart*parts,uint64_t*handles,uint32_t*offsets){
@@ -420,10 +440,13 @@ kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
   if(n>a->capacity)resize=true;
   if(n>a->capacity-a->used)reset=true;
  }
+ /* A memo hit of this draw points into an arena a reset would overwrite:
+  * the caller re-encodes the draw without the memo. */
+ if((reset||resize)&&s->memoPending){s->memoPending=0;++s->memoRetries;a5j5MemoInvalidated=1;return kIOReturnAborted;}
  if(reset||resize){
   kern_return_t kr=a5NativeBatchFlush();if(kr)return kr;
   for(unsigned i=0;i<4;i++)s->arenas[i].used=s->arenas[i].uploaded=0;
-  ++s->arenaResets;
+  ++s->arenaResets;s->memoCount=0;
  }
  for(unsigned i=0;i<count;i++){
   A5NativeUploadArena*a=&s->arenas[i];uint32_t n=(parts[i].length+63u)&~63u;
@@ -484,7 +507,7 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   free(pool);
  }
  if(s->arenaCreates||s->arenaReuses){static unsigned reports;
-  if(++reports<=8||!(reports&63)||kr)fprintf(stderr,"A5XELTE Metal upload arena: creates=%u writes=%u resets=%u staged_bytes=%llu result=%x uncertain=%u reused=%u retained=%u\n",s->arenaCreates,s->arenaWrites,s->arenaResets,(unsigned long long)s->stagedBytes,(unsigned)kr,submissionMayBeActive,s->arenaReuses,c->nativeUploadPool?kept:0);
+  if(++reports<=8||!(reports&63)||kr)fprintf(stderr,"A5XELTE Metal upload arena: memo_hits=%u memo_retries=%u creates=%u writes=%u resets=%u staged_bytes=%llu result=%x uncertain=%u reused=%u retained=%u\n",s->memoHits,s->memoRetries,s->arenaCreates,s->arenaWrites,s->arenaResets,(unsigned long long)s->stagedBytes,(unsigned)kr,submissionMayBeActive,s->arenaReuses,c->nativeUploadPool?kept:0);
  }
  {static unsigned reports;if(++reports<=8||!(reports&63)||kr)fprintf(stderr,
   "A5XELTE Metal native grouping: span_hits=%u queries_cached=%u stable_queries=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",

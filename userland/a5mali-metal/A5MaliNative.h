@@ -13,6 +13,13 @@ extern "C" {
  * set, so the next encoder may skip its full memset. */
 extern _Thread_local void *a5j5ScratchBytes;
 extern _Thread_local int a5j5ScratchClean;
+/* Buffer-texture snapshot already staged in the current batch session.
+ * A5MaliStageNativeUploads returns kIOReturnAborted with
+ * a5j5MemoInvalidated set when it must reset an arena a memo hit of the
+ * current draw points into; re-encode the draw with a5j5MemoBypass set. */
+extern _Thread_local int a5j5MemoInvalidated,a5j5MemoBypass;
+int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t *handle,uint32_t *offset);
+void A5MaliNativeUploadRemember(A5MaliClient *,const void *key,uint32_t length,uint64_t handle,uint32_t offset);
 kern_return_t A5MaliEvictIdleNativeUpload(A5MaliClient *client);
 void A5MaliDiscardNativeUploads(A5MaliClient *client);
 kern_return_t A5MaliQueryNative(A5MaliClient *,

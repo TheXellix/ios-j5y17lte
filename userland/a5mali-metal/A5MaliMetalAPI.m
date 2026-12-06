@@ -100,6 +100,7 @@ long a5j5BootArg(const char *name,long fallback)
 /* Whether the scratch handed out by the last a5j5JobScratch() call on this
  * thread was all zero (re-zeroed by a compacting batched submit). */
 static _Thread_local int a5j5ScratchWasClean;
+static int a5j5NoBounds(void){static int v=-1;if(v<0)v=getenv("A5J5_NO_BOUNDS")!=NULL;return v;}
 NSMutableData *a5j5JobScratch(void)
 {
     static _Thread_local void *kept;
@@ -2084,6 +2085,22 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 if(!(readImages&(1u<<i)) ||
                     !backing.readyForRead || backing.length>A5NativeBufferMax)return a5MiscReject(diagnosticID,__LINE__,kIOReturnBadArgument);
                 if(backing.length>4u*A5NativeBufferMax-uploadBytes)return a5MiscReject(diagnosticID,__LINE__,kIOReturnNoResources);
+                /* j5y17lte: the commit snapshots buffer textures under its
+                 * lock, so every draw of it sees the same bytes: reuse a
+                 * snapshot an earlier draw already staged (A5J5_NO_UPLOAD_MEMO=1
+                 * disables). Not with the opt-in RGBA16F LUT conversion. */
+                static int lutOn=-1;if(lutOn<0)lutOn=getenv("A5J5_F16_LUT")!=NULL;
+                if(!lutOn){
+                    uint64_t memoHandle=0;uint32_t memoOffset=0;
+                    if(A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,&memoHandle,&memoOffset)){
+                        unsigned index=0;for(;index<bufferCount;++index)if(query.buffers[index]==memoHandle)break;
+                        if(index<A5NativeSlots){
+                            if(index==bufferCount)query.buffers[bufferCount++]=memoHandle;
+                            imageBuffers[@(i)]=@(index);imageOffsets[@(i)]=@(memoOffset);
+                            surfaceReads&=~(1u<<i);continue;
+                        }
+                    }
+                }
                 uploadBytes+=backing.length;
                 NSMutableData *bytes=[NSMutableData dataWithLength:backing.length];
                 kern_return_t kr=[backing readBytesForSubmission:bytes.mutableBytes offset:0
@@ -2261,7 +2278,11 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     NSDictionary *upload=uploads[i];A5MaliUploadSlice slice=plan.slices[i];
                     unsigned index=heapIndices[slice.heap];
                     uint32_t offset=heapOffsets[slice.heap]+slice.offset;
-                    if(upload[@"image"]){imageBuffers[upload[@"image"]]=@(index);imageOffsets[upload[@"image"]]=@(offset);}
+                    if(upload[@"image"]){imageBuffers[upload[@"image"]]=@(index);imageOffsets[upload[@"image"]]=@(offset);
+                        NSUInteger imageIndex=[upload[@"image"] unsignedIntegerValue];
+                        if(!lut8Rows[upload[@"image"]]&&imageIndex<mappedImages.count&&mappedImages[imageIndex].buffer)
+                            A5MaliNativeUploadRemember(client,(__bridge const void *)mappedImages[imageIndex].buffer,
+                                (uint32_t)mappedImages[imageIndex].buffer.length,heapHandles[slice.heap],offset);}
                     else {unsigned stage=[upload[@"stage"]unsignedIntValue];NSNumber *slot=upload[@"slot"];
                         handles[stage][slot]=@(index);bufferOffsets[stage][slot]=@(offset);}
                 }
@@ -2412,7 +2433,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                  * tiles this draw's triangles cover (A5NativeBoundsCapability). */
                 if(!path && (client->gpuCommandsSupported&A5NativeBoundsCapability) &&
                    (command.draw.primitive==A5RuntimeTriangle||command.draw.primitive==A5RuntimeTriangleStrip) &&
-                   getenv("A5J5_NO_BOUNDS")==NULL)
+                   !a5j5NoBounds())
                     submit.reserved=A5NativeBoundsHint(A5MaliRuntimeMiscPositionOffset(&command.draw),command.draw.vertexCount);
                 memcpy(submit.surfaces,query.surfaces,sizeof(submit.surfaces));
                 memcpy(submit.buffers,query.buffers,sizeof(submit.buffers));
@@ -2439,7 +2460,11 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
             return KERN_SUCCESS;
         };
         uint64_t blockBegin=A5MaliWallUS();
+        a5j5MemoInvalidated=0;
         kern_return_t result=execute();
+        if(result==kIOReturnAborted&&a5j5MemoInvalidated){
+            a5j5MemoInvalidated=0;a5j5MemoBypass=1;result=execute();a5j5MemoBypass=0;
+        }
         A5J5StatAdd(A5J5StatPrepTotalUS,A5MaliElapsedUS(blockBegin,A5MaliWallUS()));
         for(NSNumber *handle in temporaryHandles){
             kern_return_t released=A5MaliReleaseNativeBuffer(client,handle.unsignedLongLongValue);
