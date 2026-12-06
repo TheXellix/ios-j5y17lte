@@ -112,11 +112,27 @@ if os.environ.get('J5_TRIM_DAEMONS') == '1':
             'com.apple.nanomediaremotelinkagent', 'com.apple.nanophone.server',
             'com.apple.nanoprefsyncd', 'com.apple.nanoregistryd', 'com.apple.nptocompaniond',
             'com.apple.pairedsyncd', 'com.apple.remotemediaservicesd',
-            'com.apple.softwareupdateservicesd']
-    dropped = [k for k in list(jobs) if k.rsplit('/', 1)[-1][:-6] in trim]
+            'com.apple.softwareupdateservicesd',
+            # bW (j5top): Visual Voicemail loops without telephony (~1 core);
+            # crash reporting/symbolication of the TTS crash loop (~1 core).
+            'com.apple.voicemail.vmd', 'com.apple.ReportCrash', 'com.apple.spindump',
+            'com.apple.coresymbolicationd',
+            # bW: other background CPU users with nothing to serve here.
+            'com.apple.aggregated', 'com.apple.announced', 'com.apple.financed',
+            'com.apple.healthappd', 'com.apple.intelligenceplatformd',
+            'com.apple.itunescloudd', 'com.apple.siriactionsd', 'com.apple.suggestd']
+    dropped = [k for k in list(jobs) if k.rsplit('/', 1)[-1][:-6] in trim or
+               (jobs[k].get('Label', '') if isinstance(jobs[k], dict) else '').startswith('com.apple.ReportCrash')]
     for k in dropped:
         del jobs[k]
     print('trimmed %d boot daemons' % len(dropped))
+    # Speech synthesis audio-unit extensions abort on launch here and are
+    # relaunched every few seconds (MacinTalk, Kona, SiriTTS).
+    appex = cache.get('AppExtensions', {})
+    tts = [k for k in list(appex) if any(n in k for n in ('MacinTalkAUSP.appex', 'KonaSynthesizer.appex', 'SiriTTSSynthesizerAU.appex'))]
+    for k in tts:
+        del appex[k]
+    print('removed %d TTS extensions' % len(tts))
 bb = jobs.get('/System/Library/LaunchDaemons/com.apple.backboardd.plist')
 if not bb or bb.get('Label') != 'com.apple.backboardd':
     raise SystemExit('backboardd job not found in the launchd cache')
