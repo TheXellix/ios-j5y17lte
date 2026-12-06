@@ -423,7 +423,8 @@ static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadA
 }
 unsigned A5J5Variant(void){
  static int pinned=-2;
- if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_NO_VARIANTS")?0:-1;}
+ /* bAA: variant 0 won (0.64 vs 1.30 ms/draw); rotation only with A5J5_VARIANTS=1. */
+ if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_VARIANTS")?-1:0;}
  if(pinned>=0)return (unsigned)pinned;
  return (unsigned)((A5MaliWallUS()/120000000u)%3u);
 }

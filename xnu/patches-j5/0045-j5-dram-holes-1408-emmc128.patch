@@ -1,0 +1,157 @@
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index 8209e15..64b3ba0 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -82,7 +82,7 @@ static dev_t emmc_bdev;
+ static bool emmc_ready;
+ static bool emmc_writable;
+ /* Opt-in bounded CMD23 + CMD18/25, no clock/pad/DMA reconfiguration. */
+-#define A5_EMMC_MAX_BLOCKS 32u
++#define A5_EMMC_MAX_BLOCKS 128u /* j5y17lte: a5emmc_blocks up to 128 (64 KiB per CMD18) */
+ #define A5_EMMC_MAX_IO_BYTES (A5_EMMC_MAX_BLOCKS * 512u)
+ #define A5_EMMC_R1_ERRORS 0xfff9a080u
+ #ifndef A5_EMMC_POLL_LIMIT
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index fbc383d..b67bbc8 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -362,8 +362,32 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#define PTOV_TABLE_SIZE 8
++#define PTOV_TABLE_SIZE 16 /* j5y17lte: physmap pieces between DRAM holes */
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
++
++/* j5y17lte (Exynos 7870): reserved ranges inside the 0x68000000..0xc0000000
++ * DRAM window given to XNU by the 1408 MiB loader layout. The secure DRAM
++ * gap between the two Linux memory banks, the MFC firmware, dram_init, the
++ * modem and GNSS shared memory. Their vm_pages exist (the page array stays
++ * linear) but are never freed, and the physical aperture does not map them.
++ * Ranges outside [gPhysBase, gPhysBase + mem_size) have no effect. */
++static const struct { uint64_t start, end; } j5_ram_holes[] = {
++	{ 0x7e400000ULL, 0x80000000ULL },
++	{ 0xae600000ULL, 0xaea00000ULL },
++	{ 0xaffff000ULL, 0xb7800000ULL },
++	{ 0xb7c00000ULL, 0xb8000000ULL },
++};
++bool j5_pa_in_ram_hole(uint64_t pa);
++bool
++j5_pa_in_ram_hole(uint64_t pa)
++{
++	for (size_t i = 0; i < sizeof(j5_ram_holes) / sizeof(j5_ram_holes[0]); i++) {
++		if (pa >= j5_ram_holes[i].start && pa < j5_ram_holes[i].end) {
++			return true;
++		}
++	}
++	return false;
++}
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ 
+@@ -1514,6 +1538,28 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+ 	++ptov_index;
+ }
+ 
++/* j5y17lte: map [start, end) into the physical aperture, leaving out the
++ * j5_ram_holes (never touched, not even speculatively). */
++static void
++j5_physmap_slide_range(ptov_table_entry *temp_ptov_table, pmap_paddr_t start, pmap_paddr_t end,
++    int pte_prot_APX, unsigned granule)
++{
++	pmap_paddr_t cur = start;
++	for (size_t i = 0; i < sizeof(j5_ram_holes) / sizeof(j5_ram_holes[0]); i++) {
++		if (j5_ram_holes[i].end <= cur || j5_ram_holes[i].start >= end) {
++			continue;
++		}
++		if (j5_ram_holes[i].start > cur) {
++			arm_vm_physmap_slide(temp_ptov_table, cur - gPhysBase + gVirtBase,
++			    j5_ram_holes[i].start - cur, pte_prot_APX, granule);
++		}
++		cur = j5_ram_holes[i].end;
++	}
++	if (cur < end) {
++		arm_vm_physmap_slide(temp_ptov_table, cur - gPhysBase + gVirtBase, end - cur, pte_prot_APX, granule);
++	}
++}
++
+ #if XNU_MONITOR
+ 
+ SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
+@@ -1573,8 +1619,7 @@ arm_vm_physmap_init(boot_args *args)
+ 	}
+ 
+ 	// Remainder of physical memory
+-	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+-	    real_avail_end - args->topOfKernelData, AP_RWNA, 0);
++	j5_physmap_slide_range(temp_ptov_table, args->topOfKernelData, real_avail_end, AP_RWNA, 0);
+ 
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+@@ -1600,8 +1645,8 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
+ 
+-	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+-	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
++	j5_physmap_slide_range(temp_ptov_table, args->topOfKernelData, real_avail_end, AP_RWNA,
++	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem, minus j5_ram_holes
+ 
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 6394730..8a663d8 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -658,6 +658,13 @@ ppnum_t delay_above_pnum = PPNUM_MAX;
+ /*
+  * Get and initialize the next delayed page.
+  */
++#if defined(__arm64__)
++/* j5y17lte: reserved DRAM inside the kernel's window (arm_vm_init.c). */
++extern bool j5_pa_in_ram_hole(uint64_t pa);
++#define J5_PAGE_IN_HOLE(pnum) j5_pa_in_ram_hole(ptoa_64(pnum))
++#else
++#define J5_PAGE_IN_HOLE(pnum) false
++#endif
+ static vm_page_t
+ vm_get_delayed_page(int grab_options)
+ {
+@@ -678,6 +685,18 @@ vm_get_delayed_page(int grab_options)
+ 		vm_free_page_unlock();
+ 		return NULL;
+ 	}
++	while (J5_PAGE_IN_HOLE(pnum)) {
++		/* Keep vm_pages[] linear; the hole page stays wired forever. */
++		vm_page_init(&vm_pages[vm_pages_count], pnum, FALSE);
++		++vm_pages_count;
++		++vm_page_pages;
++		--vm_delayed_count;
++		if (vm_delayed_count == 0 || !pmap_next_page(&pnum)) {
++			vm_delayed_count = 0;
++			vm_free_page_unlock();
++			return NULL;
++		}
++	}
+ 
+ 
+ 	assert(vm_delayed_count > 0);
+@@ -1570,7 +1589,7 @@ pmap_startup(
+ 		if (fill) {
+ 			fillPage(phys_page, fillval);
+ 		}
+-		if (vm_himemory_mode) {
++		if (vm_himemory_mode && !J5_PAGE_IN_HOLE(phys_page)) {
+ 			vm_page_release_startup(&vm_pages[i]);
+ 		}
+ 	}
+@@ -1578,7 +1597,8 @@ pmap_startup(
+ 
+ 	if (!vm_himemory_mode) {
+ 		do {
+-			if (!VMP_ERROR_GET(&vm_pages[--i])) {               /* skip retired pages */
++			if (!VMP_ERROR_GET(&vm_pages[--i]) &&               /* skip retired pages */
++			    !J5_PAGE_IN_HOLE(VM_PAGE_GET_PHYS_PAGE(&vm_pages[i]))) {
+ 				vm_page_release_startup(&vm_pages[i]);
+ 			}
+ 		} while (i != 0);

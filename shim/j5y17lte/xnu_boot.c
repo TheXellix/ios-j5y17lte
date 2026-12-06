@@ -10,11 +10,21 @@
 extern char _start[];
 
 #define LOG_BASE 0x469ff000UL
-#define RAM_BASE 0x80000000UL
 #ifndef A5XELTE_RAM_MIB
 #define A5XELTE_RAM_MIB 512
 #endif
-#if A5XELTE_RAM_MIB == 512
+#if A5XELTE_RAM_MIB == 1408
+/* j5y17lte: 0x68000000 (32 MiB aligned, above the 10 MiB bootloader_fb at
+ * 0x67000000) to 0xc0000000, the end of DRAM. The kernel never uses the
+ * reserved ranges inside (secure gap 0x7e400000-0x80000000, MFC, dram_init,
+ * modem, GNSS: xnu j5 0045); the loader only writes the kernel image. */
+#define RAM_BASE 0x68000000UL
+#define RAM_END  0xc0000000UL
+#else
+#define RAM_BASE 0x80000000UL
+#endif
+#if A5XELTE_RAM_MIB == 1408
+#elif A5XELTE_RAM_MIB == 512
 #define RAM_END  0xa0000000UL
 #elif A5XELTE_RAM_MIB == 736
 /* Opt-in lab window. Recovered SM-A510F Ax DT/memreserve ranges put the

@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 mkdir -p outxnu
 : "${RAM_MIB:=512}"
 case "$RAM_MIB" in
-    512|736) ;;
-    *) echo "RAM_MIB must be 512 or the opt-in 736" >&2; exit 1 ;;
+    512|736|1408) ;;
+    *) echo "RAM_MIB must be 512, 736 or 1408 (0x68000000..0xc0000000)" >&2; exit 1 ;;
 esac
 # S-Boot enters with SCTLR_EL1.A=1 and M=0. Unaligned widened loads from
 # byte arrays fault here, even though ordinary arm64 userspace permits them.
