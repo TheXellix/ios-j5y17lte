@@ -2090,6 +2090,21 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                  * snapshot an earlier draw already staged (A5J5_NO_UPLOAD_MEMO=1
                  * disables). Not with the opt-in RGBA16F LUT conversion. */
                 static int lutOn=-1;if(lutOn<0)lutOn=getenv("A5J5_F16_LUT")!=NULL;
+                /* j5y17lte: a private buffer already is a kernel GPU BO; bind it
+                 * like a vertex buffer instead of reading it back 256 bytes per
+                 * call and uploading a copy (bS/bT: ~2-7 ms per wallpaper draw).
+                 * CPU writes to it go through the batch transport, which drains
+                 * pending draws first. A5J5_NO_DIRECT_TEX=1 restores the copy. */
+                static int directOff=-1;if(directOff<0)directOff=getenv("A5J5_NO_DIRECT_TEX")!=NULL;
+                uint64_t direct=backing.privateKernelHandle;
+                if(direct&&!lutOn&&!directOff){
+                    unsigned index=0;for(;index<bufferCount;++index)if(query.buffers[index]==direct)break;
+                    if(index<A5NativeSlots){
+                        if(index==bufferCount)query.buffers[bufferCount++]=direct;
+                        imageBuffers[@(i)]=@(index);imageOffsets[@(i)]=@(0u);
+                        surfaceReads&=~(1u<<i);continue;
+                    }
+                }
                 if(!lutOn){
                     uint64_t memoHandle=0;uint32_t memoOffset=0;
                     if(A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,&memoHandle,&memoOffset)){
