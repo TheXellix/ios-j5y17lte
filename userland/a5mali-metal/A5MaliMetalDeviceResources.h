@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #import "A5MaliRestrictedDevice.h"
 #import "A5MaliResourceDependencies.h"
+@class A5MaliSurface;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -79,6 +80,9 @@ enum { A5MaliMaxPrivateBufferLength = 0x800000,
  * the object. With a nil deallocator the caller retains allocation ownership.
  * The caller must keep no-copy pages mapped and accessible until that point. */
 @interface A5MaliSharedReadBuffer : A5MaliPrivateBuffer
+/* j5y17lte: Shared buffers of 64 KiB or more live in an IOSurface the GPU
+ * maps in place (zero copy); nil when allocated with posix_memalign. */
+- (nullable A5MaliSurface *)a5GPUSurface;
 @end
 
 /* A retained buffer/range binding, distinct from an inline setBytes copy.

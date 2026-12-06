@@ -1,0 +1,52 @@
+diff --git a/iokit/Kernel/arm/A5XELTEDcache.h b/iokit/Kernel/arm/A5XELTEDcache.h
+index 8ee43a7..0264c49 100644
+--- a/iokit/Kernel/arm/A5XELTEDcache.h
++++ b/iokit/Kernel/arm/A5XELTEDcache.h
+@@ -28,3 +28,15 @@ a5_dcache_op(IOBufferMemoryDescriptor *md, IOOptionBits op, IOByteCount offset,
+     __asm__ volatile("dsb sy" ::: "memory");
+     return kIOReturnSuccess;
+ }
++
++/* j5y17lte: surfaces (IOBufferMemoryDescriptor with a kernel mapping) up to
++ * 2 MiB are cleaned by VA as well; larger ranges keep performOperation,
++ * which maintains the whole cache by set/way. */
++static inline IOReturn
++a5_dcache_md_op(IOMemoryDescriptor *md, IOOptionBits op, IOByteCount offset, IOByteCount length)
++{
++    IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, md);
++    if (b && length <= 0x200000)
++        return a5_dcache_op(b, op, offset, length);
++    return md->performOperation(op, offset, length);
++}
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index 60f7b49..8faa959 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -181,7 +181,7 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+     const uint64_t copyEnd=mach_absolute_time();
+     for (uint32_t i=0;i<kAS1Slots&&mode!=kAS1NativeFragment;i++) {
+         if ((cleanImages&(1u<<i)) &&
+-            ctx->surface[i]->memory->performOperation(kIOMemoryIncoherentIOStore,
++            a5_dcache_md_op(ctx->surface[i]->memory,kIOMemoryIncoherentIOStore,
+                 0,ctx->mappedBytes[i])!=kIOReturnSuccess) {
+             return kAS1SubmitIOError;
+         }
+@@ -227,8 +227,7 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+      out->timing=A5NativeJobTiming((uint32_t)(tilerNS/1000),(uint32_t)(fragmentNS/1000));}
+     if (status==kAS1SubmitCompleted && flushOutput)
+         for (uint32_t i=0;i<kAS1Slots;i++)
+-            if ((writes&(1u<<i)) && ctx->surface[i]->memory->performOperation(
+-                kIOMemoryIncoherentIOFlush,0,ctx->mappedBytes[i])!=kIOReturnSuccess)
++            if ((writes&(1u<<i)) && a5_dcache_md_op(ctx->surface[i]->memory,kIOMemoryIncoherentIOFlush,0,ctx->mappedBytes[i])!=kIOReturnSuccess)
+                 status=kAS1SubmitIOError;
+     static unsigned costs=0;
+     if(++costs<=8||!(costs&255)||status!=kAS1SubmitCompleted){
+@@ -366,7 +365,7 @@ void a5g3d_as1_submit_native_batch(A5G3DAS1Context*ctx,const uint8_t*items,
+  const uint64_t flushBegin=mach_absolute_time();
+  if(out->status==kAS1SubmitCompleted||out->status==kAS1SubmitInvalid||out->status==kAS1SubmitBusy){
+   for(unsigned i=0;i<kAS1Slots;i++)if(doneWrites&(1u<<i)){
+-   if(ctx->surface[i]->memory->performOperation(kIOMemoryIncoherentIOFlush,0,ctx->mappedBytes[i])!=kIOReturnSuccess){
++   if(a5_dcache_md_op(ctx->surface[i]->memory,kIOMemoryIncoherentIOFlush,0,ctx->mappedBytes[i])!=kIOReturnSuccess){
+     ctx->poisoned=true;out->status=kAS1SubmitIOError;
+     /* Last completed fence remains real, but the batch cannot be advertised CPU coherent. */
+     if(out->completedCount==count)--out->completedCount;

@@ -469,6 +469,33 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
     BOOL _sharedExternal;
     void (^_sharedDeallocator)(void *,NSUInteger);
     atomic_uint _sharedPurgeState;
+    IOSurfaceRef _sharedSurface;
+    A5MaliSurface *_sharedGPUSurface;
+}
+- (A5MaliSurface *)a5GPUSurface { return _sharedGPUSurface; }
+/* j5y17lte: back a large Shared buffer with a kernel IOSurface (cached
+ * mapping) so the GPU samples it in place instead of copying and uploading
+ * it per draw. Returns the locked base address, or NULL. */
+static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteger allocation,
+    IOSurfaceRef *outSurface,A5MaliSurface * __strong *outGPU)
+{
+    static int off=-1;if(off<0)off=getenv("A5J5_NO_SURFACE_BUFFERS")!=NULL;
+    if(off||allocation<0x10000||allocation>A5MaliSurfaceMaxBytes||(allocation&4095))return NULL;
+    const NSUInteger height=allocation/4096;
+    IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (__bridge id)kIOSurfaceWidth:@1024,(__bridge id)kIOSurfaceHeight:@(height),
+        (__bridge id)kIOSurfaceBytesPerElement:@4,(__bridge id)kIOSurfaceBytesPerRow:@4096,
+        (__bridge id)kIOSurfacePixelFormat:@(A5MaliTexturePixelCode(MTLPixelFormatBGRA8Unorm))});
+    if(!surface)return NULL;
+    if(IOSurfaceGetBytesPerRow(surface)!=4096||IOSurfaceGetHeight(surface)!=height||
+       IOSurfaceGetAllocSize(surface)<allocation){CFRelease(surface);return NULL;}
+    NSError *error=nil;
+    A5MaliSurface *gpu=[[device privateDevice] importSurface:surface usage:A5MaliRead error:&error];
+    if(!gpu||IOSurfaceLock(surface,0,NULL)!=kIOReturnSuccess){CFRelease(surface);return NULL;}
+    void *base=IOSurfaceGetBaseAddress(surface);
+    if(!base||((uintptr_t)base&4095)){IOSurfaceUnlock(surface,0,NULL);CFRelease(surface);return NULL;}
+    memset(base,0,allocation);
+    *outSurface=surface;*outGPU=gpu;return base;
 }
 - (instancetype)initSharedWithDevice:(A5MaliRestrictedDevice *)device length:(NSUInteger)length
 {
@@ -479,12 +506,18 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
     @synchronized (state) {
         /* Read staging is bounded separately from the four pinned kernel BOs. */
         if (state.sharedBytes > 64 * 1024 * 1024 - allocation) return nil;
-        void *pointer = NULL;
-        if (posix_memalign(&pointer, 4096, allocation)) return nil;
-        memset(pointer, 0, allocation);
         state.sharedBytes += allocation;
-        _sharedContents = pointer;
     }
+    /* Outside the accounting lock: the surface import is a kernel call. */
+    void *pointer = a5j5SurfaceBackedAllocation(device, allocation, &_sharedSurface, &_sharedGPUSurface);
+    if (!pointer) {
+        if (posix_memalign(&pointer, 4096, allocation)) {
+            @synchronized (state) { state.sharedBytes -= allocation; }
+            return nil;
+        }
+        memset(pointer, 0, allocation);
+    }
+    _sharedContents = pointer;
     _sharedDevice = device; _sharedAccounting = state;
     _sharedLength = length; _sharedAllocation = allocation;
     _sharedLock = [NSLock new];
@@ -524,6 +557,7 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
         /* Never call caller code while holding accounting/transfer locks.
          * The device remains retained through the callback's lifetime. */
         if(_sharedExternal){if(deallocator)deallocator(bytes,_sharedLength);}
+        else if(_sharedSurface){IOSurfaceUnlock(_sharedSurface,0,NULL);CFRelease(_sharedSurface);_sharedSurface=NULL;_sharedGPUSurface=nil;}
         else free(bytes);
     }
 }
@@ -543,11 +577,11 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
     if(state!=MTLPurgeableStateKeepCurrent)A5MaliWaitForResource(self,A5MaliResourceAccessWrite);
     [_sharedLock lock];MTLPurgeableState prior=atomic_load_explicit(&_sharedPurgeState,memory_order_acquire);
     BOOL failed=NO;
-    if(state==MTLPurgeableStateEmpty&&prior!=MTLPurgeableStateEmpty&&!_sharedExternal){
+    if(state==MTLPurgeableStateEmpty&&prior!=MTLPurgeableStateEmpty&&!_sharedExternal&&!_sharedSurface){
         free(_sharedContents);_sharedContents=NULL;
         @synchronized(_sharedAccounting){_sharedAccounting.sharedBytes-=_sharedAllocation;}
         _sharedAllocation=0;
-    }else if(state==MTLPurgeableStateNonVolatile&&prior==MTLPurgeableStateEmpty&&!_sharedExternal){
+    }else if(state==MTLPurgeableStateNonVolatile&&prior==MTLPurgeableStateEmpty&&!_sharedExternal&&!_sharedSurface){
         NSUInteger allocation=(_sharedLength+4095)&~(NSUInteger)4095;void *p=NULL;
         @synchronized(_sharedAccounting){
             if(_sharedAccounting.sharedBytes>64*1024*1024-allocation||posix_memalign(&p,4096,allocation))failed=YES;

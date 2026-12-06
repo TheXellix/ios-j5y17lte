@@ -2068,6 +2068,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
             NSMutableArray<NSDictionary *> *uploads=[NSMutableArray new];
             NSMutableDictionary<NSNumber *,NSNumber *> *imageBuffers=[NSMutableDictionary new];
             NSMutableDictionary<NSNumber *,NSNumber *> *imageOffsets=[NSMutableDictionary new];
+            NSMutableDictionary<NSNumber *,NSNumber *> *surfaceBuffers=[NSMutableDictionary new];
             /* j5y17lte: small RGBA16Float buffer textures (QuartzCore gradient
              * LUTs, 256x1) converted to BGRA8 here; value: the BGRA8 row bytes. */
             NSMutableDictionary<NSNumber *,NSNumber *> *lut8Rows=[NSMutableDictionary new];
@@ -2096,6 +2097,15 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                  * CPU writes to it go through the batch transport, which drains
                  * pending draws first. A5J5_NO_DIRECT_TEX=1 restores the copy. */
                 static int directOff=-1;if(directOff<0)directOff=getenv("A5J5_NO_DIRECT_TEX")!=NULL;
+                /* j5y17lte: a surface-backed Shared buffer is sampled in place
+                 * through its IOSurface mapping (the kernel cleans the CPU
+                 * cache of every read surface before the batch). */
+                if(!lutOn&&!directOff&&[backing isKindOfClass:[A5MaliSharedReadBuffer class]]){
+                    A5MaliSurface *gpu=[(A5MaliSharedReadBuffer *)backing a5GPUSurface];
+                    if(gpu&&gpu.resource.token){
+                        query.surfaces[i]=gpu.resource.token;surfaceBuffers[@(i)]=@YES;continue;
+                    }
+                }
                 uint64_t direct=backing.privateKernelHandle;
                 if(direct&&!lutOn&&!directOff){
                     unsigned index=0;for(;index<bufferCount;++index)if(query.buffers[index]==direct)break;
@@ -2354,9 +2364,10 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     A5MaliMetalTexture *t=mappedImages[i];A5NativeSpan s=mapped.surfaces[i];
                     A5RuntimeImage image={0};
                     NSNumber *bufferIndex=imageBuffers[@(i)];
-                    if(bufferIndex){
-                        s=mapped.buffers[bufferIndex.unsignedIntegerValue];
-                        uint32_t offset=imageOffsets[@(i)].unsignedIntValue;
+                    BOOL surfaceBuffer=surfaceBuffers[@(i)]!=nil;
+                    if(bufferIndex||surfaceBuffer){
+                        if(bufferIndex)s=mapped.buffers[bufferIndex.unsignedIntegerValue];
+                        uint32_t offset=bufferIndex?imageOffsets[@(i)].unsignedIntValue:0u;
                         if(offset>s.bytes||s.gpuVA>UINT64_MAX-offset)return kIOReturnBadArgument;
                         s.gpuVA+=offset;s.bytes-=offset;
                         A5MaliTextureLevelLayout l={0};
@@ -2389,7 +2400,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         chain->levelCount=(uint32_t)t.mipmapLevelCount;
                         if(!chain->levelCount||chain->levelCount>A5RuntimeMipLevels)return kIOReturnBadArgument;
                         for(uint32_t level=0;level<chain->levelCount;level++){
-                            if(bufferIndex){if(level)return kIOReturnUnsupported;chain->levels[level]=image;}
+                            if(bufferIndex||surfaceBuffer){if(level)return kIOReturnUnsupported;chain->levels[level]=image;}
                             else if(!A5MaliRuntimeImageForTexture(t,level,t.privateSurface,&s,A5MaliRead,&chain->levels[level]))return kIOReturnBadArgument;
                         }
                     }
