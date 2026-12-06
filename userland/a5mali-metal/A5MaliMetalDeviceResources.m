@@ -473,13 +473,15 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
     A5MaliSurface *_sharedGPUSurface;
 }
 - (A5MaliSurface *)a5GPUSurface { return _sharedGPUSurface; }
+- (BOOL)a5NoCopy { return _sharedExternal; }
 /* j5y17lte: back a large Shared buffer with a kernel IOSurface (cached
  * mapping) so the GPU samples it in place instead of copying and uploading
  * it per draw. Returns the locked base address, or NULL. */
 static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteger allocation,
     IOSurfaceRef *outSurface,A5MaliSurface * __strong *outGPU)
 {
-    static int off=-1;if(off<0)off=getenv("A5J5_NO_SURFACE_BUFFERS")!=NULL;
+    /* Opt-in since bZ: more surfaces cost the kernel more remaps than the copies saved. */
+    static int off=-1;if(off<0)off=getenv("A5J5_SURFACE_BUFFERS")==NULL;
     if(off||allocation<0x10000||allocation>A5MaliSurfaceMaxBytes||(allocation&4095))return NULL;
     const NSUInteger height=allocation/4096;
     IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{

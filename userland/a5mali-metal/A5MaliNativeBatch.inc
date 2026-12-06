@@ -4,7 +4,7 @@
  * commit: the same backing object has the same bytes); hash: content hash,
  * so a later commit reuses it only if the bytes are unchanged. */
 enum { A5NativeMemoMax=64 };
-typedef struct {const void *key;uint64_t hash,handle;uint32_t length,offset;unsigned session;} A5NativeUploadMemo;
+typedef struct {const void *key;uint64_t hash,full,handle;uint32_t length,offset;unsigned session,checks;} A5NativeUploadMemo;
 typedef struct {
  uint64_t handle;uint8_t *bytes;uint32_t capacity,used,uploaded;
 } A5NativeUploadArena;
@@ -421,27 +421,39 @@ static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadA
  if(kr){a5NativeArenaQuarantine(s,a->handle);return kr;}
  a->handle=0;return KERN_SUCCESS;
 }
-int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,uint64_t*handle,uint32_t*offset){
+unsigned A5J5Variant(void){
+ static int pinned=-2;
+ if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_NO_VARIANTS")?0:-1;}
+ if(pinned>=0)return (unsigned)pinned;
+ return (unsigned)((A5MaliWallUS()/120000000u)%3u);
+}
+int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,const void*cpu,uint64_t*handle,uint32_t*offset){
  A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||s->error)return 0;
  static int off=-1;if(off<0)off=getenv("A5J5_NO_UPLOAD_MEMO")!=NULL;if(off||a5j5MemoBypass)return 0;
+ const unsigned variant=A5J5Variant();
  for(unsigned i=0;i<s->memoCount;i++){A5NativeUploadMemo*m=&s->memo[i];
   if(m->length!=length)continue;
   int same=m->session==s->session&&m->key==key;
-  if(!same&&!(hash&&m->hash==hash))continue;
-  if(!same){++s->memoHashHits;m->session=s->session;m->key=key;}
+  if(!same){
+   if(variant==2||!hash||m->hash!=hash)continue;
+   /* A sparse match: verify the whole content now and then (always in
+    * variant 1), and drop the entry if it changed. */
+   if(cpu&&(variant==1||!(++m->checks&15u))&&A5J5ContentHash(cpu,length)!=m->full){m->length=0;continue;}
+   ++s->memoHashHits;m->session=s->session;m->key=key;
+  }
   *handle=m->handle;*offset=m->offset;++s->memoHits;s->memoPending=1;return 1;
  }
  return 0;
 }
-void A5MaliNativeUploadRemember(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,uint64_t handle,uint32_t offset){
+void A5MaliNativeUploadRemember(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,uint64_t full,uint64_t handle,uint32_t offset){
  A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||!handle)return;
- unsigned i=0;for(;i<s->memoCount;i++)if(s->memo[i].key==key&&s->memo[i].session==s->session)break;
+ unsigned i=0;for(;i<s->memoCount;i++)if((s->memo[i].key==key&&s->memo[i].session==s->session)||!s->memo[i].length)break;
  if(i==s->memoCount){
   if(s->memoCount==A5NativeMemoMax){ /* replace the oldest-validated entry */
    i=0;for(unsigned k=1;k<s->memoCount;k++)if(s->memo[k].session<s->memo[i].session)i=k;
   }else ++s->memoCount;
  }
- s->memo[i]=(A5NativeUploadMemo){key,hash,handle,length,offset,s->session};
+ s->memo[i]=(A5NativeUploadMemo){key,hash,full,handle,length,offset,s->session,0};
 }
 kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
  const A5MaliNativeUploadPart*parts,uint64_t*handles,uint32_t*offsets){
@@ -470,7 +482,7 @@ kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
   if(n>a->capacity){
    kern_return_t kr=a5NativeArenaRelease(s,a);if(kr)return s->error=kr;
    free(a->bytes);memset(a,0,sizeof(*a));
-   uint32_t capacity=0x40000;while(capacity<n)capacity*=2;
+   uint32_t capacity=0x400000;while(capacity<n)capacity*=2; /* j5y17lte: 4 MiB minimum, fewer resets */
    a->bytes=calloc(1,capacity);if(!a->bytes)return s->error=kIOReturnNoMemory;
    struct {A5MaliHeader header;uint32_t bytes,usage;} request={{1,sizeof(request),0,0},capacity,A5MaliRead|A5MaliWrite};
    struct {A5MaliHeader header;uint64_t handle;uint32_t bytes,usage;} reply={0};size_t size=sizeof(reply);
@@ -521,7 +533,7 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   /* Only memo entries whose arena was kept with its bytes stay valid. */
   for(unsigned m=0;m<s->memoCount;m++){
    int ok=0;for(unsigned i=0;i<4;i++)if(pool->arenas[i].handle==s->memo[m].handle&&
-    s->memo[m].hash&&s->memo[m].offset+s->memo[m].length<=pool->arenas[i].used)ok=1;
+    s->memo[m].hash&&s->memo[m].full&&s->memo[m].length&&s->memo[m].offset+s->memo[m].length<=pool->arenas[i].used)ok=1;
    if(ok)pool->memo[pool->memoCount++]=s->memo[m];
   }
   c->nativeUploadPool=pool;

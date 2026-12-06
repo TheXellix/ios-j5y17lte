@@ -20,8 +20,22 @@ extern _Thread_local int a5j5ScratchClean;
  * current draw points into; re-encode the draw with a5j5MemoBypass set. */
 extern _Thread_local int a5j5MemoInvalidated,a5j5MemoBypass;
 /* hash: content hash of the snapshot (0: unknown, same-commit match only). */
-int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t *handle,uint32_t *offset);
-void A5MaliNativeUploadRemember(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t handle,uint32_t offset);
+/* cpu: the bytes, for an occasional full check of a cross-commit match. */
+int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,const void *cpu,uint64_t *handle,uint32_t *offset);
+void A5MaliNativeUploadRemember(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t fullHash,uint64_t handle,uint32_t offset);
+/* j5y17lte variants: every 120 s the provider rotates runtime switches so
+ * one boot compares them (A5J5_VARIANT=N pins one; A5J5_NO_VARIANTS=1 keeps
+ * 0). 0: all optimizations; 1: full content hash on every reuse; 2: no
+ * cross-commit upload memo. */
+unsigned A5J5Variant(void);
+/* Sparse fingerprint: length plus 512 words spread over the bytes. */
+static inline uint64_t A5J5SparseHash(const void *p,size_t n){
+    const uint8_t *b=(const uint8_t *)p;uint64_t h=0x9ae16a3b2f90404fULL^n;const uint64_t k=0x9e3779b97f4a7c15ULL;
+    if(n<8)return n+1;
+    size_t step=n/512;if(step<8)step=8;
+    for(size_t i=0;i+8<=n;i+=step){uint64_t w;memcpy(&w,b+i,8);h=(h^w)*k;h^=h>>31;}
+    uint64_t w;memcpy(&w,b+n-8,8);h=(h^w)*k;h^=h>>29;return h?h:1;
+}
 /* Fast 64-bit content hash (never 0). */
 static inline uint64_t A5J5ContentHash(const void *p,size_t n){
     const uint8_t *b=(const uint8_t *)p;uint64_t h0=0x243f6a8885a308d3ULL^n,h1=0x13198a2e03707344ULL,h2=0xa4093822299f31d0ULL,h3=0x082efa98ec4e6c89ULL;

@@ -2115,15 +2115,17 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         surfaceReads&=~(1u<<i);continue;
                     }
                 }
-                uint64_t contentHash=0;
+                uint64_t contentHash=0,contentFull=0;
                 if(!lutOn){
                     uint64_t memoHandle=0;uint32_t memoOffset=0;
-                    int memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,0,&memoHandle,&memoOffset);
+                    int memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,0,NULL,&memoHandle,&memoOffset);
                     /* Not staged in this commit: a later commit may reuse an
-                     * earlier commit's copy if the bytes are unchanged. */
+                     * earlier commit's copy if the sparse fingerprint matches
+                     * (the lookup verifies the full content now and then). */
                     const void *cpu=memoHit?NULL:[backing contents];
-                    if(cpu){contentHash=A5J5ContentHash(cpu,backing.length);
-                        memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,contentHash,&memoHandle,&memoOffset);}
+                    if(cpu){contentHash=A5J5SparseHash(cpu,backing.length);
+                        memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,contentHash,cpu,&memoHandle,&memoOffset);
+                        if(!memoHit)contentFull=A5J5ContentHash(cpu,backing.length);}
                     if(memoHit){
                         unsigned index=0;for(;index<bufferCount;++index)if(query.buffers[index]==memoHandle)break;
                         if(index<A5NativeSlots){
@@ -2134,6 +2136,9 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                     }
                 }
                 uploadBytes+=backing.length;
+                {BOOL shared=[backing isKindOfClass:[A5MaliSharedReadBuffer class]];
+                 A5J5StatAdd(shared?([(A5MaliSharedReadBuffer *)backing a5NoCopy]?A5J5StatCopyNoCopyKB:A5J5StatCopySharedKB):A5J5StatCopyOtherKB,backing.length/1024);
+                 A5J5StatAdd(A5J5StatCopies,1);}
                 NSMutableData *bytes=[NSMutableData dataWithLength:backing.length];
                 kern_return_t kr=[backing readBytesForSubmission:bytes.mutableBytes offset:0
                     length:bytes.length client:client];
@@ -2183,7 +2188,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         bytes=converted;lut8Rows[@(i)]=@(row8);
                     }
                 }
-                [uploads addObject:@{@"data":bytes,@"image":@(i),@"hash":@(contentHash)}];
+                [uploads addObject:@{@"data":bytes,@"image":@(i),@"hash":@(contentHash),@"full":@(contentFull)}];
                 surfaceReads&=~(1u<<i);
                 [snapshots addObject:bytes];
             }
@@ -2314,7 +2319,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         NSUInteger imageIndex=[upload[@"image"] unsignedIntegerValue];
                         if(!lut8Rows[upload[@"image"]]&&imageIndex<mappedImages.count&&mappedImages[imageIndex].buffer)
                             A5MaliNativeUploadRemember(client,(__bridge const void *)mappedImages[imageIndex].buffer,
-                                (uint32_t)mappedImages[imageIndex].buffer.length,[upload[@"hash"] unsignedLongLongValue],heapHandles[slice.heap],offset);}
+                                (uint32_t)mappedImages[imageIndex].buffer.length,[upload[@"hash"] unsignedLongLongValue],[upload[@"full"] unsignedLongLongValue],heapHandles[slice.heap],offset);}
                     else {unsigned stage=[upload[@"stage"]unsignedIntValue];NSNumber *slot=upload[@"slot"];
                         handles[stage][slot]=@(index);bufferOffsets[stage][slot]=@(offset);}
                 }

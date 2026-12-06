@@ -26,9 +26,10 @@ enum { A5J5StatCommits, A5J5StatDraws, A5J5StatExecUS, A5J5StatBatchUS, A5J5Stat
        A5J5StatWaitUS, A5J5StatWaits, A5J5StatEncodeUS,
        A5J5StatWorkUS, A5J5StatQueryUS, A5J5StatAllocUS, A5J5StatJobUS, A5J5StatSubmitUS, A5J5StatLabelUS,
        A5J5StatPrepIndexUS, A5J5StatPrepImageUS, A5J5StatPrepBufferUS, A5J5StatPrepUploadUS,
-       A5J5StatPrepDescUS, A5J5StatPrepTotalUS, A5J5StatJoinUS, A5J5StatJoins, A5J5StatSlotUS,
+       A5J5StatPrepDescUS, A5J5StatPrepTotalUS, A5J5StatJoinUS, A5J5StatJoins, A5J5StatSlotUS, A5J5StatCopyNoCopyKB, A5J5StatCopySharedKB, A5J5StatCopyOtherKB, A5J5StatCopies,
        A5J5StatCount };
 extern _Atomic uint64_t a5j5Stats[A5J5StatCount];
+unsigned A5J5Variant(void);
 extern _Atomic uint64_t a5j5StatsSecond;
 static inline void A5J5StatAdd(unsigned k,uint64_t v){ atomic_fetch_add_explicit(&a5j5Stats[k],v,memory_order_relaxed); }
 static inline void A5J5StatTick(void)
@@ -59,8 +60,9 @@ static inline void A5J5StatTick(void)
             (unsigned long long)(v[A5J5StatPrepBufferUS]/1000),(unsigned long long)(v[A5J5StatPrepUploadUS]/1000),
             (unsigned long long)(v[A5J5StatPrepDescUS]/1000),(unsigned long long)(v[A5J5StatPrepTotalUS]/1000));
     if(was&&v[A5J5StatCommits])
-        fprintf(stderr,"A5J5 stats draw-wait: join_ms=%llu joins=%llu slot_ms=%llu\n",
+        fprintf(stderr,"A5J5 stats draw-wait: join_ms=%llu joins=%llu slot_ms=%llu variant=%u copies=%llu nocopy_kb=%llu shared_kb=%llu other_kb=%llu\n",
             (unsigned long long)(v[A5J5StatJoinUS]/1000),(unsigned long long)v[A5J5StatJoins],
-            (unsigned long long)(v[A5J5StatSlotUS]/1000));
+            (unsigned long long)(v[A5J5StatSlotUS]/1000),A5J5Variant(),(unsigned long long)v[A5J5StatCopies],
+            (unsigned long long)v[A5J5StatCopyNoCopyKB],(unsigned long long)v[A5J5StatCopySharedKB],(unsigned long long)v[A5J5StatCopyOtherKB]);
 }
 #endif

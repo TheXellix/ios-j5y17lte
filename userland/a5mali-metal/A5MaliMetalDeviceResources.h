@@ -83,6 +83,8 @@ enum { A5MaliMaxPrivateBufferLength = 0x800000,
 /* j5y17lte: Shared buffers of 64 KiB or more live in an IOSurface the GPU
  * maps in place (zero copy); nil when allocated with posix_memalign. */
 - (nullable A5MaliSurface *)a5GPUSurface;
+/* Wraps caller memory (newBufferWithBytesNoCopy). */
+- (BOOL)a5NoCopy;
 @end
 
 /* A retained buffer/range binding, distinct from an inline setBytes copy.
