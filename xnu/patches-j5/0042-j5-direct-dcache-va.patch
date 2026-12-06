@@ -105,15 +105,10 @@ index e2f72b9..2044c92 100644
  #include <IOKit/IOUserClient.h>
  #include <IOKit/IOBufferMemoryDescriptor.h>
 diff --git a/iokit/Kernel/arm/A5XELTENativeClient.inc b/iokit/Kernel/arm/A5XELTENativeClient.inc
-index 63acad2..e000703 100644
+index 63acad2..f5e5ed3 100644
 --- a/iokit/Kernel/arm/A5XELTENativeClient.inc
 +++ b/iokit/Kernel/arm/A5XELTENativeClient.inc
-@@ -1,3 +1,4 @@
-+extern "C" int copyin(const unsigned long long uaddr, void *kaddr, size_t len);
- /* IOUserClient's out-of-line input descriptor is not automatically wired.
-  * Snapshot it while prepared, then release the wire before resource locks or
-  * GPU dispatch. The GPU only consumes our owned kernel copy, never this MD.
-@@ -9,6 +10,17 @@ static IOReturn a5gpu_copy_native_input(IOMemoryDescriptor *descriptor,
+@@ -9,6 +9,17 @@ static IOReturn a5gpu_copy_native_input(IOMemoryDescriptor *descriptor,
          memcpy(copy,input,bytes);
          return kIOReturnSuccess;
      }
@@ -126,12 +121,12 @@ index 63acad2..e000703 100644
 +    if (fast && descriptor->getLength()>=bytes) {
 +        IOByteCount segment=0;
 +        const addr64_t user=descriptor->getPhysicalSegment(0,&segment,_kIOMemorySourceSegment);
-+        if (user && segment>=bytes && !copyin((unsigned long long)user,copy,bytes)) return kIOReturnSuccess;
++        if (user && segment>=bytes && !copyin((user_addr_t)user,copy,bytes)) return kIOReturnSuccess;
 +    }
      IOReturn kr=descriptor->prepare(kIODirectionOut);
      if (kr!=kIOReturnSuccess) return kr;
      IOByteCount copied=descriptor->readBytes(0,copy,bytes);
-@@ -200,7 +212,7 @@ IOReturn A5XELTEGPUUserClient::nativeBulkWrite(IOExternalMethodArguments *args)
+@@ -200,7 +211,7 @@ IOReturn A5XELTEGPUUserClient::nativeBulkWrite(IOExternalMethodArguments *args)
      if (!fClosed && entry.buffer && entry.generation==static_cast<uint32_t>(r.handle>>32) &&
          (entry.usage&kA5GPUClientWrite) && r.offset<=entry.bytes && r.length<=entry.bytes-r.offset) {
          kr=entry.buffer->writeBytes(r.offset,copy+sizeof(r),r.length)==r.length ?
