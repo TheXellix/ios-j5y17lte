@@ -3,6 +3,7 @@
 #define A5_MALI_NATIVE_H
 #include "A5MaliBridge.h"
 #include "../a5xelte-gpu-translation/native_abi.h"
+#include <string.h>
 /* Release only terminal, idle pooled upload BOs. Call with the device lock.
  * No active session/current unsubmitted snapshot may be evicted. */
 #ifdef __cplusplus
@@ -18,8 +19,19 @@ extern _Thread_local int a5j5ScratchClean;
  * a5j5MemoInvalidated set when it must reset an arena a memo hit of the
  * current draw points into; re-encode the draw with a5j5MemoBypass set. */
 extern _Thread_local int a5j5MemoInvalidated,a5j5MemoBypass;
-int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t *handle,uint32_t *offset);
-void A5MaliNativeUploadRemember(A5MaliClient *,const void *key,uint32_t length,uint64_t handle,uint32_t offset);
+/* hash: content hash of the snapshot (0: unknown, same-commit match only). */
+int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t *handle,uint32_t *offset);
+void A5MaliNativeUploadRemember(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t handle,uint32_t offset);
+/* Fast 64-bit content hash (never 0). */
+static inline uint64_t A5J5ContentHash(const void *p,size_t n){
+    const uint8_t *b=(const uint8_t *)p;uint64_t h0=0x243f6a8885a308d3ULL^n,h1=0x13198a2e03707344ULL,h2=0xa4093822299f31d0ULL,h3=0x082efa98ec4e6c89ULL;
+    const uint64_t k=0x9e3779b97f4a7c15ULL;size_t i=0;
+    for(;i+32<=n;i+=32){uint64_t w[4];memcpy(w,b+i,32);
+        h0=(h0^w[0])*k;h1=(h1^w[1])*k;h2=(h2^w[2])*k;h3=(h3^w[3])*k;}
+    for(;i<n;i++)h0=(h0^b[i])*k;
+    uint64_t h=h0^(h1>>17)^(h1<<47)^(h2>>31)^(h2<<33)^(h3>>43)^(h3<<21);
+    h^=h>>29;h*=0xbf58476d1ce4e5b9ULL;h^=h>>32;return h?h:1;
+}
 kern_return_t A5MaliEvictIdleNativeUpload(A5MaliClient *client);
 void A5MaliDiscardNativeUploads(A5MaliClient *client);
 kern_return_t A5MaliQueryNative(A5MaliClient *,

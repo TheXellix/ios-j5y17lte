@@ -2105,9 +2105,16 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         surfaceReads&=~(1u<<i);continue;
                     }
                 }
+                uint64_t contentHash=0;
                 if(!lutOn){
                     uint64_t memoHandle=0;uint32_t memoOffset=0;
-                    if(A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,&memoHandle,&memoOffset)){
+                    int memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,0,&memoHandle,&memoOffset);
+                    /* Not staged in this commit: a later commit may reuse an
+                     * earlier commit's copy if the bytes are unchanged. */
+                    const void *cpu=memoHit?NULL:[backing contents];
+                    if(cpu){contentHash=A5J5ContentHash(cpu,backing.length);
+                        memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,contentHash,&memoHandle,&memoOffset);}
+                    if(memoHit){
                         unsigned index=0;for(;index<bufferCount;++index)if(query.buffers[index]==memoHandle)break;
                         if(index<A5NativeSlots){
                             if(index==bufferCount)query.buffers[bufferCount++]=memoHandle;
@@ -2166,7 +2173,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         bytes=converted;lut8Rows[@(i)]=@(row8);
                     }
                 }
-                [uploads addObject:@{@"data":bytes,@"image":@(i)}];
+                [uploads addObject:@{@"data":bytes,@"image":@(i),@"hash":@(contentHash)}];
                 surfaceReads&=~(1u<<i);
                 [snapshots addObject:bytes];
             }
@@ -2297,7 +2304,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                         NSUInteger imageIndex=[upload[@"image"] unsignedIntegerValue];
                         if(!lut8Rows[upload[@"image"]]&&imageIndex<mappedImages.count&&mappedImages[imageIndex].buffer)
                             A5MaliNativeUploadRemember(client,(__bridge const void *)mappedImages[imageIndex].buffer,
-                                (uint32_t)mappedImages[imageIndex].buffer.length,heapHandles[slice.heap],offset);}
+                                (uint32_t)mappedImages[imageIndex].buffer.length,[upload[@"hash"] unsignedLongLongValue],heapHandles[slice.heap],offset);}
                     else {unsigned stage=[upload[@"stage"]unsignedIntValue];NSNumber *slot=upload[@"slot"];
                         handles[stage][slot]=@(index);bufferOffsets[stage][slot]=@(offset);}
                 }

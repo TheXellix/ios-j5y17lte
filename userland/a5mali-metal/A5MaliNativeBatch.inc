@@ -1,4 +1,10 @@
 /* Internal preparation session. No synthetic hardware fence is returned. */
+/* j5y17lte upload memo entry: a buffer-texture snapshot staged in an arena.
+ * session: the batch session that staged or last re-validated it (same
+ * commit: the same backing object has the same bytes); hash: content hash,
+ * so a later commit reuses it only if the bytes are unchanged. */
+enum { A5NativeMemoMax=64 };
+typedef struct {const void *key;uint64_t hash,handle;uint32_t length,offset;unsigned session;} A5NativeUploadMemo;
 typedef struct {
  uint64_t handle;uint8_t *bytes;uint32_t capacity,used,uploaded;
 } A5NativeUploadArena;
@@ -25,8 +31,8 @@ typedef struct {
  /* j5y17lte: buffer-texture snapshots already staged in this session's
   * arenas (key: the backing object), reused by later draws of the commit.
   * Cleared whenever an arena is reset or released. */
- struct {const void *key;uint32_t length,offset;uint64_t handle;} memo[32];unsigned memoCount;
- unsigned memoHits,memoPending,memoRetries;
+ A5NativeUploadMemo memo[A5NativeMemoMax];unsigned memoCount;
+ unsigned memoHits,memoHashHits,memoPending,memoRetries,session;
  /* j5y17lte: every span the kernel reported in the current mapping epoch.
   * A span changes only with a remap, which changes the epoch, so a query
   * whose tokens are all known needs no kernel call (that call would wait
@@ -54,7 +60,7 @@ void A5MaliSetNativeDrawLabel(const char *label){
 }
 /* Retain at most four 1MiB idle arenas. Large transient allocations are
  * released normally; only real terminal work can enter this pool. */
-typedef struct { A5NativeUploadArena arenas[4]; } A5NativeUploadPool;
+typedef struct { A5NativeUploadArena arenas[4]; A5NativeUploadMemo memo[A5NativeMemoMax]; unsigned memoCount; } A5NativeUploadPool;
 static void a5NativeArenaQuarantine(A5NativeBatchSession*,uint64_t);
 static kern_return_t a5NativeReleasePooled(A5MaliClient*c,A5NativeUploadArena*a){
  struct {A5MaliHeader header;uint64_t handle;} request={{1,sizeof(request),0,0},a->handle};
@@ -65,7 +71,7 @@ static kern_return_t a5NativeReleasePooled(A5MaliClient*c,A5NativeUploadArena*a)
 }
 kern_return_t A5MaliEvictIdleNativeUpload(A5MaliClient*c){
  if(!c||!c->call||!c->nativeUploadPool||(nativeBatch&&nativeBatch->client==c))return kIOReturnNoResources;
- A5NativeUploadPool*p=c->nativeUploadPool;
+ A5NativeUploadPool*p=c->nativeUploadPool;p->memoCount=0;
  for(unsigned i=4;i>0;i--)if(p->arenas[i-1].handle)return a5NativeReleasePooled(c,&p->arenas[i-1]);
  return kIOReturnNoResources;
 }
@@ -310,9 +316,11 @@ kern_return_t A5MaliBeginNativeBatch(A5MaliClient*c){
  if(!s->packet){free(s->compact);free(s);return kIOReturnNoMemory;}
  if(c->nativeUploadPool){
   A5NativeUploadPool*p=c->nativeUploadPool;memcpy(s->arenas,p->arenas,sizeof(s->arenas));
+  memcpy(s->memo,p->memo,sizeof(s->memo));s->memoCount=p->memoCount;
   for(unsigned i=0;i<4;i++)if(s->arenas[i].handle)++s->arenaReuses;
   free(p);c->nativeUploadPool=NULL;
  }
+ {static unsigned sessions;s->session=++sessions;}
  s->client=c;s->call=c->call;s->context=c->context;nativeBatch=s;c->call=a5NativeBatchTransport;c->context=s;return KERN_SUCCESS;
 }
 /* A5NativeCompactEncode's format, with memcpy, and on success re-zeroing the
@@ -413,18 +421,27 @@ static kern_return_t a5NativeArenaRelease(A5NativeBatchSession*s,A5NativeUploadA
  if(kr){a5NativeArenaQuarantine(s,a->handle);return kr;}
  a->handle=0;return KERN_SUCCESS;
 }
-int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t*handle,uint32_t*offset){
+int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,uint64_t*handle,uint32_t*offset){
  A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||s->error)return 0;
  static int off=-1;if(off<0)off=getenv("A5J5_NO_UPLOAD_MEMO")!=NULL;if(off||a5j5MemoBypass)return 0;
- for(unsigned i=0;i<s->memoCount;i++)if(s->memo[i].key==key&&s->memo[i].length==length){
-  *handle=s->memo[i].handle;*offset=s->memo[i].offset;++s->memoHits;s->memoPending=1;return 1;}
+ for(unsigned i=0;i<s->memoCount;i++){A5NativeUploadMemo*m=&s->memo[i];
+  if(m->length!=length)continue;
+  int same=m->session==s->session&&m->key==key;
+  if(!same&&!(hash&&m->hash==hash))continue;
+  if(!same){++s->memoHashHits;m->session=s->session;m->key=key;}
+  *handle=m->handle;*offset=m->offset;++s->memoHits;s->memoPending=1;return 1;
+ }
  return 0;
 }
-void A5MaliNativeUploadRemember(A5MaliClient*c,const void*key,uint32_t length,uint64_t handle,uint32_t offset){
+void A5MaliNativeUploadRemember(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,uint64_t handle,uint32_t offset){
  A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||!handle)return;
- unsigned i=0;for(;i<s->memoCount;i++)if(s->memo[i].key==key)break;
- if(i==s->memoCount){if(s->memoCount==32)return;++s->memoCount;}
- s->memo[i].key=key;s->memo[i].length=length;s->memo[i].handle=handle;s->memo[i].offset=offset;
+ unsigned i=0;for(;i<s->memoCount;i++)if(s->memo[i].key==key&&s->memo[i].session==s->session)break;
+ if(i==s->memoCount){
+  if(s->memoCount==A5NativeMemoMax){ /* replace the oldest-validated entry */
+   i=0;for(unsigned k=1;k<s->memoCount;k++)if(s->memo[k].session<s->memo[i].session)i=k;
+  }else ++s->memoCount;
+ }
+ s->memo[i]=(A5NativeUploadMemo){key,hash,handle,length,offset,s->session};
 }
 kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
  const A5MaliNativeUploadPart*parts,uint64_t*handles,uint32_t*offsets){
@@ -488,8 +505,11 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
  unsigned kept=0;
  for(unsigned i=0;i<4;i++){
   A5NativeUploadArena*a=&s->arenas[i];
-  if(pool&&a->handle&&a->capacity<=0x100000){
-   a->used=a->uploaded=0;pool->arenas[i]=*a;memset(a,0,sizeof(*a));++kept;continue;
+  /* j5y17lte: keep arenas up to A5NativeBufferMax with their staged bytes,
+   * so the memo can serve unchanged textures to later commits. */
+  if(pool&&a->handle&&a->capacity<=A5NativeBufferMax){
+   if(a->uploaded!=a->used)a->used=a->uploaded=0;
+   pool->arenas[i]=*a;memset(a,0,sizeof(*a));++kept;continue;
   }
   if(a->handle){
    if(submissionMayBeActive)a5NativeArenaQuarantine(s,a->handle);
@@ -497,7 +517,15 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   }
   free(a->bytes);
  }
- if(kept&&!kr)c->nativeUploadPool=pool;
+ if(kept&&!kr){
+  /* Only memo entries whose arena was kept with its bytes stay valid. */
+  for(unsigned m=0;m<s->memoCount;m++){
+   int ok=0;for(unsigned i=0;i<4;i++)if(pool->arenas[i].handle==s->memo[m].handle&&
+    s->memo[m].hash&&s->memo[m].offset+s->memo[m].length<=pool->arenas[i].used)ok=1;
+   if(ok)pool->memo[pool->memoCount++]=s->memo[m];
+  }
+  c->nativeUploadPool=pool;
+ }
  else if(pool){
   /* A failed release of another arena poisons reuse for this connection. */
   for(unsigned i=0;i<4;i++)if(pool->arenas[i].handle){
@@ -507,7 +535,7 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
   free(pool);
  }
  if(s->arenaCreates||s->arenaReuses){static unsigned reports;
-  if(++reports<=8||!(reports&63)||kr)fprintf(stderr,"A5XELTE Metal upload arena: memo_hits=%u memo_retries=%u creates=%u writes=%u resets=%u staged_bytes=%llu result=%x uncertain=%u reused=%u retained=%u\n",s->memoHits,s->memoRetries,s->arenaCreates,s->arenaWrites,s->arenaResets,(unsigned long long)s->stagedBytes,(unsigned)kr,submissionMayBeActive,s->arenaReuses,c->nativeUploadPool?kept:0);
+  if(++reports<=8||!(reports&63)||kr)fprintf(stderr,"A5XELTE Metal upload arena: memo_hits=%u memo_hash_hits=%u memo_retries=%u creates=%u writes=%u resets=%u staged_bytes=%llu result=%x uncertain=%u reused=%u retained=%u\n",s->memoHits,s->memoHashHits,s->memoRetries,s->arenaCreates,s->arenaWrites,s->arenaResets,(unsigned long long)s->stagedBytes,(unsigned)kr,submissionMayBeActive,s->arenaReuses,c->nativeUploadPool?kept:0);
  }
  {static unsigned reports;if(++reports<=8||!(reports&63)||kr)fprintf(stderr,
   "A5XELTE Metal native grouping: span_hits=%u queries_cached=%u stable_queries=%u query_barriers=%u mutation_barriers=%u epoch_barriers=%u capacity_flushes=%u result=%x query_us=%llu transport_us=%llu upload_us=%llu submit_us=%llu\n",
