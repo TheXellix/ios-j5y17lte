@@ -120,7 +120,10 @@ if os.environ.get('J5_TRIM_DAEMONS') == '1':
             # bW: other background CPU users with nothing to serve here.
             'com.apple.aggregated', 'com.apple.announced', 'com.apple.financed',
             'com.apple.healthappd', 'com.apple.intelligenceplatformd',
-            'com.apple.itunescloudd', 'com.apple.siriactionsd', 'com.apple.suggestd']
+            'com.apple.itunescloudd', 'com.apple.siriactionsd', 'com.apple.suggestd',
+            # bZ/bAA boot: no Bluetooth driver and failing FairPlay; launchd
+            # restarted both every few seconds for the whole boot.
+            'com.apple.bluetoothd', 'com.apple.fairplayd.H2']
     dropped = [k for k in list(jobs) if k.rsplit('/', 1)[-1][:-6] in trim or
                (jobs[k].get('Label', '') if isinstance(jobs[k], dict) else '').startswith('com.apple.ReportCrash')]
     for k in dropped:
