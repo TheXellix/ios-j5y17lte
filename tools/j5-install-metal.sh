@@ -181,7 +181,10 @@ if [ -n "${J5_LSDB:-}" ]; then
 	ls=/private/var/mobile/Containers/Data/InternalDaemon/F13C62BE-FBCF-4910-8C38-699A9567EF3E/Library/Caches
 	install -d -m 0755 "$root$ls"
 	for f in "$J5_LSDB"/*.csstore; do
-		install -m 0600 "$f" "$root$ls/$(basename "$f")"
+		# 0644: lsd (mobile) must be able to read it even when the installed
+		# root helper predates STAGE/owners (bAC: root:0600 -> EACCES, so lsd
+		# rebuilt the whole database on every boot, ~3 min).
+		install -m 0644 "$f" "$root$ls/$(basename "$f")"
 		echo "mobile $ls/$(basename "$f")" >> "$stage/owners"
 	done
 	if [ -f "$J5_LSDB/LastBuildInfo.plist" ]; then
