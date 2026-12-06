@@ -318,3 +318,18 @@ code must stay disabled (a5touch=0 a5touchprobe=0 a5keys=0, no a5gpu).
 - Settings: ~60-100 draws per frame at ~1.25-1.5 ms each. xnu 0040 (j5slotfast): copy and cache-store only the
   changed job ranges per slot (Panfrost zeroes only the polygon list head): kernel+GPU per draw 0.69 -> 0.49 ms (bQ).
 - xnu 0041: defaults G3D 1001 MHz, j5passmerge=1, j5slotfast=1.
+- 2026-12-06/07 speed round:
+  - j5top (xnu 0043): background daemons used 2-4 cores (ReportCrash on a TTS crash loop, Visual Voicemail
+    vmd, ...). J5_TRIM_DAEMONS now drops 30 jobs plus the 3 TTS appexes; idle CPU <1 s per 10 s.
+  - backboardd per draw: bV 1.81 ms (texture memo), bAA variant 0 0.64 ms (sparse fingerprint, 4 MiB
+    arenas). bAC: 30-60 MB/s of NoCopy images still copied when arenas reset (variant 1 = per-buffer
+    IOSurface staging, untested). Buffer textures > 8 MiB staged through IOSurfaces (wallpaper).
+  - RAM: XNU had only 736 MiB (0x80000000..0xae000000) of 2 GiB -> continuous re-reads from the PIO eMMC
+    (2.8 GB/session). 1408 MiB layout 0x68000000..0xc0000000 (J5_RAM_MIB=1408): xnu 0045 keeps the
+    reserved ranges (secure gap 0x7e400000-0x80000000, MFC, dram_init, modem, GNSS) out of the free list
+    and the physmap; 0046 fixes the bootstrap scanout mapping that replaced the RAM L2 table (hang after
+    the green block). bAD then panicked in kmem_range_init (compressor claim too big for the 4K KVA):
+    next try boot-arg vm_compression_limit=188416.
+  - Boot ~4.5 min: restored LaunchServices csstores were root:0600 (installed /usr/local/sbin
+    j5-root-install predates STAGE/owners), so lsd rebuilt the DB every boot (28 x 5 s MobileGestalt
+    Wi-Fi timeouts + 70 s). Installer now writes them 0644.
