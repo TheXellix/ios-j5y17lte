@@ -471,18 +471,23 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
     atomic_uint _sharedPurgeState;
     IOSurfaceRef _sharedSurface;
     A5MaliSurface *_sharedGPUSurface;
+    IOSurfaceRef _stagedSurface;
+    A5MaliSurface *_stagedGPU;
+    void *_stagedBase;
+    uint64_t _stagedHash;
+    unsigned _stagedChecks;
 }
 - (A5MaliSurface *)a5GPUSurface { return _sharedGPUSurface; }
 - (BOOL)a5NoCopy { return _sharedExternal; }
 /* j5y17lte: back a large Shared buffer with a kernel IOSurface (cached
  * mapping) so the GPU samples it in place instead of copying and uploading
  * it per draw. Returns the locked base address, or NULL. */
-static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteger allocation,
-    IOSurfaceRef *outSurface,A5MaliSurface * __strong *outGPU)
+static void *a5j5SurfaceBackedAllocationForced(A5MaliRestrictedDevice *device,NSUInteger allocation,
+    IOSurfaceRef *outSurface,A5MaliSurface * __strong *outGPU,BOOL forced)
 {
     /* Opt-in since bZ: more surfaces cost the kernel more remaps than the copies saved. */
     static int off=-1;if(off<0)off=getenv("A5J5_SURFACE_BUFFERS")==NULL;
-    if(off||allocation<0x10000||allocation>A5MaliSurfaceMaxBytes||(allocation&4095))return NULL;
+    if((off&&!forced)||allocation<0x10000||allocation>A5MaliSurfaceMaxBytes||(allocation&4095))return NULL;
     const NSUInteger height=allocation/4096;
     IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{
         (__bridge id)kIOSurfaceWidth:@1024,(__bridge id)kIOSurfaceHeight:@(height),
@@ -498,6 +503,32 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
     if(!base||((uintptr_t)base&4095)){IOSurfaceUnlock(surface,0,NULL);CFRelease(surface);return NULL;}
     memset(base,0,allocation);
     *outSurface=surface;*outGPU=gpu;return base;
+}
+static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteger allocation,
+    IOSurfaceRef *outSurface,A5MaliSurface * __strong *outGPU)
+{ return a5j5SurfaceBackedAllocationForced(device,allocation,outSurface,outGPU,NO); }
+- (A5MaliSurface *)a5StagedSurface
+{
+    [_sharedLock lock];
+    A5MaliSurface *result=nil;
+    if(_sharedContents&&atomic_load_explicit(&_sharedPurgeState,memory_order_acquire)==MTLPurgeableStateNonVolatile){
+        NSUInteger allocation=(_sharedLength+4095)&~(NSUInteger)4095;
+        if(!_stagedSurface)
+            _stagedBase=a5j5SurfaceBackedAllocationForced(_sharedDevice,allocation,&_stagedSurface,&_stagedGPU,YES);
+        if(_stagedBase){
+            /* Sparse fingerprint each use, full content check every 16th. */
+            uint64_t h=A5J5SparseHash(_sharedContents,_sharedLength);
+            if(h!=_stagedHash||!(++_stagedChecks&15u)){
+                uint64_t full=A5J5ContentHash(_sharedContents,_sharedLength);
+                if(h!=_stagedHash||full!=A5J5ContentHash(_stagedBase,_sharedLength)){
+                    memcpy(_stagedBase,_sharedContents,_sharedLength);_stagedHash=h;
+                }
+            }
+            result=_stagedGPU;
+        }
+    }
+    [_sharedLock unlock];
+    return result;
 }
 - (instancetype)initSharedWithDevice:(A5MaliRestrictedDevice *)device length:(NSUInteger)length
 {
@@ -530,7 +561,7 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
     bytes:(void *)bytes length:(NSUInteger)length
     deallocator:(void (^)(void *,NSUInteger))deallocator
 {
-    if(!device||!bytes||!length||length>A5MaliMaxPrivateBufferLength||
+    if(!device||!bytes||!length||length>A5MaliMaxNoCopyLength||
         ((uintptr_t)bytes&(A5MaliBufferPageSize-1))||
         (length&(A5MaliBufferPageSize-1))||(uintptr_t)bytes>UINTPTR_MAX-length||
         ![[device privateDevice] supportsNativePrograms]||!(self=[super init]))return nil;
@@ -540,7 +571,8 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
     void (^releaseBytes)(void *,NSUInteger)=[deallocator copy];
     A5MaliResourceAccounting *state=accounting(device);
     @synchronized(state){
-        if(state.sharedBytes>64*1024*1024-length)return nil;
+        /* Caller-owned pages: accounting only (no allocation here). */
+        if(state.sharedBytes>256*1024*1024-length)return nil;
         state.sharedBytes+=length;
     }
     _sharedDevice=device;_sharedAccounting=state;_sharedLock=lock;
@@ -560,6 +592,7 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
          * The device remains retained through the callback's lifetime. */
         if(_sharedExternal){if(deallocator)deallocator(bytes,_sharedLength);}
         else if(_sharedSurface){IOSurfaceUnlock(_sharedSurface,0,NULL);CFRelease(_sharedSurface);_sharedSurface=NULL;_sharedGPUSurface=nil;}
+        if(_stagedSurface){IOSurfaceUnlock(_stagedSurface,0,NULL);CFRelease(_stagedSurface);_stagedSurface=NULL;_stagedGPU=nil;}
         else free(bytes);
     }
 }
@@ -829,7 +862,7 @@ static void logBufferRejection(NSUInteger length,MTLResourceOptions options,cons
     A5MaliSharedReadBuffer *buffer=[[A5MaliSharedReadBuffer alloc]initNoCopyWithDevice:self
         bytes:bytes length:length deallocator:deallocator];
     if(!buffer)logBufferRejection(length,options,!bytes?"no-copy-nil-source":
-        !length||length>A5MaliMaxPrivateBufferLength?"no-copy-length":
+        !length||length>A5MaliMaxNoCopyLength?"no-copy-length":
         ((uintptr_t)bytes&(A5MaliBufferPageSize-1))||(length&(A5MaliBufferPageSize-1))?"no-copy-page-alignment":
         (uintptr_t)bytes>UINTPTR_MAX-length?"no-copy-address-span":
         ![[self privateDevice] supportsNativePrograms]?"no-copy-native-queue-unavailable":"no-copy-accounting-or-allocation");

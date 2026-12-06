@@ -5,7 +5,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-enum { A5MaliMaxPrivateBufferLength = 0x800000,
+enum { A5MaliMaxNoCopyLength = 0x2000000, /* j5y17lte: large CA images, staged through an IOSurface */
+       A5MaliMaxPrivateBufferLength = 0x800000,
        A5MaliPrivateBufferSlots = 4, A5MaliBufferPageSize = 4096 };
 
 /* Kernel0155 allocates pinned private buffers, not user-mappable shared
@@ -85,6 +86,10 @@ enum { A5MaliMaxPrivateBufferLength = 0x800000,
 - (nullable A5MaliSurface *)a5GPUSurface;
 /* Wraps caller memory (newBufferWithBytesNoCopy). */
 - (BOOL)a5NoCopy;
+/* j5y17lte: an IOSurface copy of the whole buffer, refreshed when its
+ * content fingerprint changes, for buffer textures larger than one 8 MiB
+ * native buffer window (the GPU maps surfaces up to 32 MiB). */
+- (nullable A5MaliSurface *)a5StagedSurface;
 @end
 
 /* A retained buffer/range binding, distinct from an inline setBytes copy.

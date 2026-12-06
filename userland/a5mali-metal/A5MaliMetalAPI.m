@@ -2083,6 +2083,16 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 A5MaliMetalTexture *image=mappedImages[i];
                 A5MaliPrivateBuffer *backing=image.buffer;
                 if(!backing)continue;
+                /* j5y17lte: a buffer texture larger than one native buffer
+                 * window (e.g. a full-resolution wallpaper) is sampled from an
+                 * IOSurface copy refreshed only when its content changes. */
+                if((readImages&(1u<<i))&&backing.readyForRead&&backing.length>A5NativeBufferMax&&
+                   [backing isKindOfClass:[A5MaliSharedReadBuffer class]]){
+                    A5MaliSurface *staged=[(A5MaliSharedReadBuffer *)backing a5StagedSurface];
+                    if(staged&&staged.resource.token){
+                        query.surfaces[i]=staged.resource.token;surfaceBuffers[@(i)]=@YES;continue;
+                    }
+                }
                 if(!(readImages&(1u<<i)) ||
                     !backing.readyForRead || backing.length>A5NativeBufferMax)return a5MiscReject(diagnosticID,__LINE__,kIOReturnBadArgument);
                 if(backing.length>4u*A5NativeBufferMax-uploadBytes)return a5MiscReject(diagnosticID,__LINE__,kIOReturnNoResources);
