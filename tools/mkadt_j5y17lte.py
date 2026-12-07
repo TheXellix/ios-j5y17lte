@@ -45,7 +45,7 @@ def build(model='iphone8plus', ram_mib=512):
     # (0xb0000000) reservations.
     # 1408 MiB: 0x68000000..0xc0000000; the kernel never uses the reserved
     # ranges inside (secure gap, MFC, modem, GNSS: xnu j5 0045).
-    assert ram_mib in (512, 736, 1408)
+    assert ram_mib in (512, 736, 1024, 1408)
     # The donor's optional /product is D22AP-specific Apple metadata.
     root = mkadt.build(seed=os.urandom(64), qemu=True, donor_product=False)
     set_prop(root, 'compatible', mkadt.cstr('samsung,j5y17lte') +
@@ -200,7 +200,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--model', choices=sorted(MODELS), default='iphone8plus')
-    parser.add_argument('--ram-mib', type=int, choices=(512, 736, 1408), default=512)
+    parser.add_argument('--ram-mib', type=int, choices=(512, 736, 1024, 1408), default=512)
     args = parser.parse_args()
     blob = adt.serialize(build(args.model, args.ram_mib))
     args.output.write_bytes(blob)

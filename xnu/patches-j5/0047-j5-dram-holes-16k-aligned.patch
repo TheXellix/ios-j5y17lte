@@ -1,0 +1,20 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index b67bbc8..0fc5669 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -370,11 +370,13 @@ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SI
+  * gap between the two Linux memory banks, the MFC firmware, dram_init, the
+  * modem and GNSS shared memory. Their vm_pages exist (the page array stays
+  * linear) but are never freed, and the physical aperture does not map them.
+- * Ranges outside [gPhysBase, gPhysBase + mem_size) have no effect. */
++ * Ranges outside [gPhysBase, gPhysBase + mem_size) have no effect. Every
++ * bound is a multiple of 16 KiB: VM pages are 16 KiB over 4 KiB PTEs here
++ * (PAGE_RATIO 4), and write_pte_fast panics on a misaligned physmap PTE. */
+ static const struct { uint64_t start, end; } j5_ram_holes[] = {
+ 	{ 0x7e400000ULL, 0x80000000ULL },
+ 	{ 0xae600000ULL, 0xaea00000ULL },
+-	{ 0xaffff000ULL, 0xb7800000ULL },
++	{ 0xafffc000ULL, 0xb7800000ULL }, /* dram_init (0xaffff000) rounded down to a 16 KiB VM page */
+ 	{ 0xb7c00000ULL, 0xb8000000ULL },
+ };
+ bool j5_pa_in_ram_hole(uint64_t pa);

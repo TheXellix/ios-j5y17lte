@@ -20,10 +20,15 @@ extern char _start[];
  * modem, GNSS: xnu j5 0045); the loader only writes the kernel image. */
 #define RAM_BASE 0x68000000UL
 #define RAM_END  0xc0000000UL
+#elif A5XELTE_RAM_MIB == 1024
+/* j5y17lte: the whole upper bank 0x80000000..0xc0000000 (same base as the
+ * 736 MiB layout); MFC, dram_init, modem and GNSS stay unused (xnu 0045). */
+#define RAM_BASE 0x80000000UL
+#define RAM_END  0xc0000000UL
 #else
 #define RAM_BASE 0x80000000UL
 #endif
-#if A5XELTE_RAM_MIB == 1408
+#if A5XELTE_RAM_MIB == 1408 || A5XELTE_RAM_MIB == 1024
 #elif A5XELTE_RAM_MIB == 512
 #define RAM_END  0xa0000000UL
 #elif A5XELTE_RAM_MIB == 736
