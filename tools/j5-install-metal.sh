@@ -147,6 +147,16 @@ if os.environ.get('J5_GPU_BENCH') == '1':
     env['A5J5_BENCH'] = '1'
 else:
     env.pop('A5J5_BENCH', None)
+# J5_PLUGIN_ENV="A=1 B=2": extra provider switches for backboardd (e.g.
+# A5J5_NO_VARIANTS=1 pins variant 0). Unset keys from earlier runs are kept
+# only if listed again.
+for k in [k for k in env if k.startswith('A5J5_') and k != 'A5J5_BENCH']:
+    del env[k]
+for item in os.environ.get('J5_PLUGIN_ENV', '').split():
+    if '=' in item and item.startswith('A5J5_'):
+        k, v = item.split('=', 1)
+        env[k] = v
+print('backboardd provider env: %s' % ' '.join('%s=%s' % kv for kv in sorted(env.items()) if kv[0].startswith('A5J5_')))
 bb['EnvironmentVariables'] = env
 open(sys.argv[3], 'wb').write(plistlib.dumps(cache, fmt=plistlib.FMT_BINARY, sort_keys=False))
 print('launchd cache: %d jobs, compiler job added' % len(jobs))
