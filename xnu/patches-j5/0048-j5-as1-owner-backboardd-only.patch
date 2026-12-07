@@ -1,0 +1,71 @@
+diff --git a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+index 2044c92..dbc16a4 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUUserClient.cpp
+@@ -171,6 +171,35 @@ a5gpu_sample_status(A5G3DTransferStatus status)
+     }
+ }
+ 
++/* j5y17lte: AS1 has a single owner. Only the compositor may create it, so
++ * a client that starts first (PosterBoard, ~10 s into boot once the LS DB is
++ * no longer rebuilt) cannot lock backboardd out (bAF: Query17 NoMemory,
++ * backboardd abort loop). j5as1any=1 restores first-come ownership. */
++static bool
++a5gpu_as1_owner_allowed(task_t task)
++{
++    int any = 0;
++    if (PE_parse_boot_argn("j5as1any", &any, sizeof(any)) && any == 1)
++        return true;
++    if (task == TASK_NULL)
++        return false;
++    proc_t process = static_cast<proc_t>(get_bsdtask_info(task));
++    if (!process)
++        return false;
++    const char *identity = cs_identity_get(process);
++    if (identity && !strcmp(identity, "com.apple.backboardd"))
++        return true;
++    vnode_t executable = proc_getexecutablevnode(process);
++    if (!executable)
++        return false;
++    char path[128] = {};
++    int length = sizeof(path);
++    const bool pathOK = vn_getpath(executable, path, &length) == 0 &&
++        !strcmp(path, "/usr/libexec/backboardd");
++    vnode_put(executable);
++    return pathOK;
++}
++
+ bool
+ A5XELTEGPUUserClient::posterAuthorized(task_t task)
+ {
+@@ -482,7 +511,7 @@ bool A5XELTEGPUUserClient::ensureSurfaceMappingLocked(uint32_t index,const A5GPU
+     if (fClosed || index>=kA5GPUClientMaxResources || !fSlots[index].surface.surface)
+         return failed("invalid-logical",4);
+     if (fSlots[index].mapped) return true;
+-    if (!fAS1) fAS1=a5g3d_as1_create();
++    if (!fAS1 && a5gpu_as1_owner_allowed(fTask)) fAS1=a5g3d_as1_create();
+     if (!fAS1) return failed("context-create",4);
+     uint32_t occupied=0;
+     for (uint32_t i=0;i<kA5GPUClientMaxResources;i++)
+@@ -876,7 +905,7 @@ A5XELTEGPUUserClient::mapBuffer(IOExternalMethodArguments *args)
+         return kIOReturnNotFound;
+     }
+     if (!fAS1)
+-        fAS1 = a5g3d_as1_create();
++        fAS1 = a5gpu_as1_owner_allowed(fTask) ? a5g3d_as1_create() : nullptr;
+     const bool ok = fAS1 && a5g3d_as1_map_buffer(fAS1, slot,
+         entry.buffer, entry.bytes);
+     if (ok)
+diff --git a/iokit/Kernel/arm/A5XELTENativeClient.inc b/iokit/Kernel/arm/A5XELTENativeClient.inc
+index f5e5ed3..da8bb2a 100644
+--- a/iokit/Kernel/arm/A5XELTENativeClient.inc
++++ b/iokit/Kernel/arm/A5XELTENativeClient.inc
+@@ -35,7 +35,7 @@ IOReturn A5XELTEGPUUserClient::nativeTokensLocked(const uint64_t *surfaces,
+     uint32_t *physicalReads,uint32_t *physicalWrites,uint32_t *physicalBuffers)
+ {
+     if (fClosed) return kIOReturnNotOpen;
+-    if (!fAS1 && result) fAS1=a5g3d_as1_create();
++    if (!fAS1 && result && a5gpu_as1_owner_allowed(fTask)) fAS1=a5g3d_as1_create();
+     if (!fAS1) return result?kIOReturnNoMemory:kIOReturnNotOpen;
+     if (physicalReads) *physicalReads=0;
+     if (physicalWrites) *physicalWrites=0;
