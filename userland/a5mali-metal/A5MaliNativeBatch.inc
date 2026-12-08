@@ -309,6 +309,15 @@ static kern_return_t a5NativeBatchTransport(void *context,uint32_t selector,cons
 kern_return_t A5MaliBeginNativeBatch(A5MaliClient*c){
  if(nativeBatch)return kIOReturnBusy;
  if(!c||!c->call||(c->gpuCommandsSupported&(A5NativeCapability|A5NativeBatchCapability))!=(A5NativeCapability|A5NativeBatchCapability))return kIOReturnUnsupported;
+ /* j5y17lte: retry releasing quarantined upload BOs. No session is active and
+  * the previous one joined its batch, so the kernel (which refuses on a
+  * poisoned GPU context) can now free them; a transient failure (bAT: one
+  * kIOReturnBusy) no longer blocks every later commit forever. */
+ for(unsigned i=0;i<4;i++)if(c->nativeUploadQuarantine[i]){
+  struct {A5MaliHeader header;uint64_t handle;} request={{1,sizeof(request),0,0},c->nativeUploadQuarantine[i]};
+  size_t size=0;kern_return_t kr=c->call(c->context,9,&request,sizeof(request),NULL,&size);
+  if(!kr&&!size)c->nativeUploadQuarantine[i]=0;
+ }
  for(unsigned i=0;i<4;i++)if(c->nativeUploadQuarantine[i])return kIOReturnNotReady;
  A5NativeBatchSession*s=calloc(1,sizeof(*s));if(!s)return kIOReturnNoMemory;
  s->packet=malloc(sizeof(A5NativeBatchRequest)+A5NativeBatchMax*(sizeof(A5NativeSubmitRequest)+A5NativeJobBytes));
