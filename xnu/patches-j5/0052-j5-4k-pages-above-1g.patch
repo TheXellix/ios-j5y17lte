@@ -1,0 +1,23 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 195967c..1328f3a 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -406,7 +406,17 @@ arm_init(
+ 		/*
+ 		 * Select the advertised kernel page size.
+ 		 */
+-		if (args->memSize > 1ULL * 1024 * 1024 * 1024) {
++		/* j5y17lte: keep the 4 KiB hardware page size with more than 1 GiB
++		 * (1408 MiB layout). 16 KiB VM pages over 4 KiB PTEs were never used
++		 * by this port and hit latent bugs (commpage, pmap_assert_free).
++		 * j5pages16=1 restores Apple's choice. */
++		int j5_pages16 = 0;
++#if defined(A5XELTE)
++		(void)PE_parse_boot_argn("j5pages16", &j5_pages16, sizeof(j5_pages16));
++#else
++		j5_pages16 = 1;
++#endif
++		if (j5_pages16 && args->memSize > 1ULL * 1024 * 1024 * 1024) {
+ 			/*
+ 			 * arm64 device with > 1GB of RAM:
+ 			 * kernel uses 16KB pages.
