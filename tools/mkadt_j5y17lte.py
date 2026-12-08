@@ -148,7 +148,9 @@ def build(model='iphone8plus', ram_mib=512):
         ('width', mkadt.u32(720)),
         ('height', mkadt.u32(1280)),
         ('stride', mkadt.u32(2880)),
-        ('virtual-base', mkadt.u64(0x68000000)),
+        # 1408 MiB layout: XNU RAM starts at 0x68000000, so the canvas moves
+        # below the bootloader_fb (bAP/bAQ: pmap_assert_free on 0x68004000).
+        ('virtual-base', mkadt.u64(0x66000000 if ram_mib == 1408 else 0x68000000)),
         ('canvas-width', mkadt.u32(m['width'])),
         ('canvas-height', mkadt.u32(m['height'])),
     ]))
