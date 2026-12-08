@@ -132,7 +132,10 @@ if os.environ.get('J5_TRIM_DAEMONS') == '1':
     # Speech synthesis audio-unit extensions abort on launch here and are
     # relaunched every few seconds (MacinTalk, Kona, SiriTTS).
     appex = cache.get('AppExtensions', {})
-    tts = [k for k in list(appex) if any(n in k for n in ('MacinTalkAUSP.appex', 'KonaSynthesizer.appex', 'SiriTTSSynthesizerAU.appex'))]
+    # bAM: AegirPoster (Astronomy wallpaper) needs an in-process Metal device
+    # (only backboardd gets the GPU here) and aborted 35 times in 15 minutes.
+    tts = [k for k in list(appex) if any(n in k for n in ('MacinTalkAUSP.appex', 'KonaSynthesizer.appex',
+           'SiriTTSSynthesizerAU.appex', 'AegirPoster.appex'))]
     for k in tts:
         del appex[k]
     print('removed %d TTS extensions' % len(tts))
