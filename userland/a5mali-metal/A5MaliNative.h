@@ -20,8 +20,8 @@ extern _Thread_local int a5j5ScratchClean;
  * current draw points into; re-encode the draw with a5j5MemoBypass set. */
 extern _Thread_local int a5j5MemoInvalidated,a5j5MemoBypass;
 /* hash: content hash of the snapshot (0: unknown, same-commit match only). */
-/* cpu: the bytes, for an occasional full check of a cross-commit match. */
-int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,const void *cpu,uint64_t *handle,uint32_t *offset);
+/* full: nonzero to verify a cross-commit match against the whole content. */
+int A5MaliNativeUploadLookup(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t full,uint64_t *handle,uint32_t *offset);
 void A5MaliNativeUploadRemember(A5MaliClient *,const void *key,uint32_t length,uint64_t hash,uint64_t fullHash,uint64_t handle,uint32_t offset);
 /* j5y17lte variants: every 120 s the provider rotates runtime switches so
  * one boot compares them (A5J5_VARIANT=N pins one; A5J5_NO_VARIANTS=1 keeps

@@ -479,6 +479,19 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
 }
 - (A5MaliSurface *)a5GPUSurface { return _sharedGPUSurface; }
 - (BOOL)a5NoCopy { return _sharedExternal; }
+- (BOOL)a5FingerprintSparse:(uint64_t *)sparse full:(uint64_t *)full
+{
+    if(!sparse)return NO;
+    [_sharedLock lock];
+    BOOL ok=_sharedContents&&_sharedLength&&
+        atomic_load_explicit(&_sharedPurgeState,memory_order_acquire)==MTLPurgeableStateNonVolatile;
+    if(ok){
+        *sparse=A5J5SparseHash(_sharedContents,_sharedLength);
+        if(full)*full=A5J5ContentHash(_sharedContents,_sharedLength);
+    }
+    [_sharedLock unlock];
+    return ok;
+}
 /* j5y17lte: back a large Shared buffer with a kernel IOSurface (cached
  * mapping) so the GPU samples it in place instead of copying and uploading
  * it per draw. Returns the locked base address, or NULL. */

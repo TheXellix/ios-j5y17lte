@@ -425,22 +425,22 @@ unsigned A5J5Variant(void){
  static int pinned=-2;
  /* bAD: 0 = arena memo (bAA winner); 1 = also stage NoCopy textures >= 256 KiB
   * in IOSurfaces. Rotates every 120 s; A5J5_NO_VARIANTS=1 pins 0. */
- if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_NO_VARIANTS")?0:-1;}
+ /* bAK: variant 1 removed; pinned to 0 unless A5J5_VARIANTS=1 asks to rotate. */
+ if(pinned==-2){const char*v=getenv("A5J5_VARIANT");pinned=v?atoi(v):getenv("A5J5_VARIANTS")?-1:0;}
  if(pinned>=0)return (unsigned)pinned;
  return (unsigned)((A5MaliWallUS()/120000000u)%2u);
 }
-int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,const void*cpu,uint64_t*handle,uint32_t*offset){
+int A5MaliNativeUploadLookup(A5MaliClient*c,const void*key,uint32_t length,uint64_t hash,uint64_t full,uint64_t*handle,uint32_t*offset){
  A5NativeBatchSession*s=nativeBatch;if(!s||s->client!=c||s->error)return 0;
  static int off=-1;if(off<0)off=getenv("A5J5_NO_UPLOAD_MEMO")!=NULL;if(off||a5j5MemoBypass)return 0;
- const unsigned variant=A5J5Variant();
  for(unsigned i=0;i<s->memoCount;i++){A5NativeUploadMemo*m=&s->memo[i];
   if(m->length!=length)continue;
   int same=m->session==s->session&&m->key==key;
   if(!same){
-   if(variant==2||!hash||m->hash!=hash)continue;
-   /* A sparse match: verify the whole content now and then (always in
-    * variant 1), and drop the entry if it changed. */
-   if(cpu&&(variant==1||!(++m->checks&15u))&&A5J5ContentHash(cpu,length)!=m->full){m->length=0;continue;}
+   if(!hash||m->hash!=hash)continue;
+   /* A sparse match. full (computed by the caller under the buffer's lock,
+    * every 16th lookup) verifies the whole content; a mismatch drops it. */
+   if(full&&full!=m->full){m->length=0;continue;}
    ++s->memoHashHits;m->session=s->session;m->key=key;
   }
   *handle=m->handle;*offset=m->offset;++s->memoHits;s->memoPending=1;return 1;

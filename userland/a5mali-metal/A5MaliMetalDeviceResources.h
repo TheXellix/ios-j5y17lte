@@ -86,6 +86,11 @@ enum { A5MaliMaxNoCopyLength = 0x2000000, /* j5y17lte: large CA images, staged t
 - (nullable A5MaliSurface *)a5GPUSurface;
 /* Wraps caller memory (newBufferWithBytesNoCopy). */
 - (BOOL)a5NoCopy;
+/* j5y17lte: content fingerprints computed under the buffer's lock, so a
+ * concurrent purge cannot free the bytes mid-read (bAG-bAK SIGSEGV in
+ * A5J5SparseHash). NO when the contents are purged or absent. full may be
+ * NULL (sparse only). */
+- (BOOL)a5FingerprintSparse:(uint64_t *)sparse full:(nullable uint64_t *)full;
 /* j5y17lte: an IOSurface copy of the whole buffer, refreshed when its
  * content fingerprint changes, for buffer textures larger than one 8 MiB
  * native buffer window (the GPU maps surfaces up to 32 MiB). */

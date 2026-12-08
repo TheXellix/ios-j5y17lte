@@ -2087,8 +2087,7 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                  * window (e.g. a full-resolution wallpaper) is sampled from an
                  * IOSurface copy refreshed only when its content changes. */
                 if((readImages&(1u<<i))&&backing.readyForRead&&[backing isKindOfClass:[A5MaliSharedReadBuffer class]]&&
-                   (backing.length>A5NativeBufferMax||
-                    (A5J5Variant()==1&&backing.length>=0x40000&&[(A5MaliSharedReadBuffer *)backing a5NoCopy]))){
+                   backing.length>A5NativeBufferMax){
                     A5MaliSurface *staged=[(A5MaliSharedReadBuffer *)backing a5StagedSurface];
                     if(staged&&staged.resource.token){
                         query.surfaces[i]=staged.resource.token;surfaceBuffers[@(i)]=@YES;continue;
@@ -2129,14 +2128,25 @@ static void a5j5RunBenchmark(A5MaliRestrictedDevice *device)
                 uint64_t contentHash=0,contentFull=0;
                 if(!lutOn){
                     uint64_t memoHandle=0;uint32_t memoOffset=0;
-                    int memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,0,NULL,&memoHandle,&memoOffset);
+                    int memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,0,0,&memoHandle,&memoOffset);
                     /* Not staged in this commit: a later commit may reuse an
-                     * earlier commit's copy if the sparse fingerprint matches
-                     * (the lookup verifies the full content now and then). */
-                    const void *cpu=memoHit?NULL:[backing contents];
-                    if(cpu){contentHash=A5J5SparseHash(cpu,backing.length);
-                        memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,contentHash,cpu,&memoHandle,&memoOffset);
-                        if(!memoHit)contentFull=A5J5ContentHash(cpu,backing.length);}
+                     * earlier commit's copy if the sparse fingerprint matches;
+                     * every 16th lookup also checks the full content. Both are
+                     * computed under the buffer's lock (purge race). */
+                    if(!memoHit&&[backing isKindOfClass:[A5MaliSharedReadBuffer class]]){
+                        A5MaliSharedReadBuffer *shared=(A5MaliSharedReadBuffer *)backing;
+                        static unsigned fingerprintTick;
+                        uint64_t verify=0;
+                        BOOL wantFull=!(++fingerprintTick&15u);
+                        if([shared a5FingerprintSparse:&contentHash full:wantFull?&verify:NULL]){
+                            memoHit=A5MaliNativeUploadLookup(client,(__bridge const void *)backing,(uint32_t)backing.length,contentHash,verify,&memoHandle,&memoOffset);
+                            if(!memoHit){
+                                uint64_t again=0;
+                                if(verify)contentFull=verify;
+                                else if([shared a5FingerprintSparse:&again full:&contentFull]&&again!=contentHash)contentFull=0;
+                            }
+                        }
+                    }
                     if(memoHit){
                         unsigned index=0;for(;index<bufferCount;++index)if(query.buffers[index]==memoHandle)break;
                         if(index<A5NativeSlots){
