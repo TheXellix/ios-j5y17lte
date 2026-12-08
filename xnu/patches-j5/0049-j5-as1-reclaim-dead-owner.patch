@@ -1,0 +1,45 @@
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+index 7f71f08..0f55710 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+@@ -16,6 +16,7 @@
+ #include <pexpert/pexpert.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <sys/proc.h>
+ 
+ /* Generated only on the local build host from the user's staged IPSW.
+  * The source repository never contains the translated shader or descriptor.
+@@ -123,6 +124,7 @@ static inline uint32_t a5g3d_as1_slot_table_page(uint32_t slot)
+ static inline uint32_t a5g3d_as1_slot_tables(uint32_t slot)
+ { return slot<kAS1LargeSlots ? (uint32_t)kAS1TablesPerSlot : (uint32_t)kAS1SmallTablesPerSlot; }
+ struct A5G3DAS1Context {
++    int ownerPid; /* j5y17lte: process that created this context */
+     IOBufferMemoryDescriptor *tables;
+     IOBufferMemoryDescriptor *jobs;
+     SweetSurface *surface[kAS1Slots];
+@@ -422,7 +424,24 @@ a5g3d_as1_create()
+         IODelete(ctx, A5G3DAS1Context, 1);
+         return nullptr;
+     }
++    ctx->ownerPid = proc_selfpid();
+     IOLockLock(lock);
++    if (gAS1Owner) {
++        /* j5y17lte: a crashed owner's user client was never torn down (bAG/bAH:
++         * every new backboardd got NoMemory -> abort loop). If its process is
++         * gone, orphan that context (its pages stay allocated: a bounded leak)
++         * and let the new client own AS1. j5as1reclaim=0 disables this. */
++        int reclaim = 1;
++        (void)PE_parse_boot_argn("j5as1reclaim", &reclaim, sizeof(reclaim));
++        proc_t previous = reclaim == 1 ? proc_find(gAS1Owner->ownerPid) : nullptr;
++        if (previous != nullptr)
++            proc_rele(previous);
++        if (reclaim == 1 && previous == nullptr && gAS1Owner->ownerPid != ctx->ownerPid) {
++            IOLog("A5XELTE G3D AS1: owner pid %d is gone; context orphaned for pid %d\n",
++                gAS1Owner->ownerPid, ctx->ownerPid);
++            gAS1Owner = nullptr;
++        }
++    }
+     if (gAS1Owner) {
+         IOLockUnlock(lock);
+         ctx->tables->release();
