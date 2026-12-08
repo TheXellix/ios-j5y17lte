@@ -561,7 +561,7 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
     bytes:(void *)bytes length:(NSUInteger)length
     deallocator:(void (^)(void *,NSUInteger))deallocator
 {
-    if(!device||!bytes||!length||length>A5MaliMaxNoCopyLength||
+    if(!device||!bytes||!length||length>A5MaliMaxPrivateBufferLength||
         ((uintptr_t)bytes&(A5MaliBufferPageSize-1))||
         (length&(A5MaliBufferPageSize-1))||(uintptr_t)bytes>UINTPTR_MAX-length||
         ![[device privateDevice] supportsNativePrograms]||!(self=[super init]))return nil;
@@ -571,8 +571,9 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
     void (^releaseBytes)(void *,NSUInteger)=[deallocator copy];
     A5MaliResourceAccounting *state=accounting(device);
     @synchronized(state){
-        /* Caller-owned pages: accounting only (no allocation here). */
-        if(state.sharedBytes>256*1024*1024-length)return nil;
+        /* bAF..bAH: accepting more/larger caller-owned buffers (32 MiB, 256 MiB
+         * total) crashed backboardd reading caller pages; back to 8 MiB/64 MiB. */
+        if(state.sharedBytes>64*1024*1024-length)return nil;
         state.sharedBytes+=length;
     }
     _sharedDevice=device;_sharedAccounting=state;_sharedLock=lock;
@@ -862,7 +863,7 @@ static void logBufferRejection(NSUInteger length,MTLResourceOptions options,cons
     A5MaliSharedReadBuffer *buffer=[[A5MaliSharedReadBuffer alloc]initNoCopyWithDevice:self
         bytes:bytes length:length deallocator:deallocator];
     if(!buffer)logBufferRejection(length,options,!bytes?"no-copy-nil-source":
-        !length||length>A5MaliMaxNoCopyLength?"no-copy-length":
+        !length||length>A5MaliMaxPrivateBufferLength?"no-copy-length":
         ((uintptr_t)bytes&(A5MaliBufferPageSize-1))||(length&(A5MaliBufferPageSize-1))?"no-copy-page-alignment":
         (uintptr_t)bytes>UINTPTR_MAX-length?"no-copy-address-span":
         ![[self privateDevice] supportsNativePrograms]?"no-copy-native-queue-unavailable":"no-copy-accounting-or-allocation");
