@@ -333,3 +333,14 @@ code must stay disabled (a5touch=0 a5touchprobe=0 a5keys=0, no a5gpu).
   - Boot ~4.5 min: restored LaunchServices csstores were root:0600 (installed /usr/local/sbin
     j5-root-install predates STAGE/owners), so lsd rebuilt the DB every boot (28 x 5 s MobileGestalt
     Wi-Fi timeouts + 70 s). Installer now writes them 0644.
+- 2026-12-08:
+  - Black screens bAF-bAL: plugin bugs from 1b8e4d9 (shared-buffer dealloc free()d NoCopy caller pages;
+    fingerprint read racing purge). Fixed in metal55; stable bAM.
+  - RAM 1408 MiB (0x68000000..0xc0000000, J5_RAM_MIB=1408 + j5modemram=1) works (bAR: 336020 free 4 KiB
+    pages = 1.31 GB; storage idle after boot). Needed: xnu 0046 (bootstrap scanout blocks share the RAM L2),
+    0047 (16K-aligned holes), 0051 (commpage text VA aligned), 0052 (keep 4 KiB VM pages above 1 GiB: XNU
+    switched to 16 KiB pages, a mode this port never used), and the ADT j5-panel canvas moved from
+    0x68000000 to 0x66000000. Boot: PosterBoard at ~40 s.
+  - xnu 0053: 7 AS1 buffer windows; plugin rotates its 4 upload arenas (texture snapshot cache).
+  - Local plugin build on Arch: tools stand-ins in work/localbuild (xcrun -> clang + ld64.lld
+    -adhoc_codesign, iPhoneOS 18.2 SDK from Xcode_16.2.xip, compiler-rt @available stub). ~6 s.
