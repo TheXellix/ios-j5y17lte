@@ -604,11 +604,15 @@ static void *a5j5SurfaceBackedAllocation(A5MaliRestrictedDevice *device,NSUInteg
         @synchronized (_sharedAccounting) { _sharedAccounting.sharedBytes -= _sharedAllocation; }
         /* Never call caller code while holding accounting/transfer locks.
          * The device remains retained through the callback's lifetime. */
+        /* Exactly one owner releases the bytes: the caller (NoCopy), the
+         * IOSurface (surface-backed), or free(). (bAF-bAL: a misplaced else
+         * also free()d NoCopy caller pages -> heap corruption in backboardd.) */
         if(_sharedExternal){if(deallocator)deallocator(bytes,_sharedLength);}
         else if(_sharedSurface){IOSurfaceUnlock(_sharedSurface,0,NULL);CFRelease(_sharedSurface);_sharedSurface=NULL;_sharedGPUSurface=nil;}
-        if(_stagedSurface){IOSurfaceUnlock(_stagedSurface,0,NULL);CFRelease(_stagedSurface);_stagedSurface=NULL;_stagedGPU=nil;}
         else free(bytes);
     }
+    /* The staged copy (large buffer textures) is independent of the bytes. */
+    if(_stagedSurface){IOSurfaceUnlock(_stagedSurface,0,NULL);CFRelease(_stagedSurface);_stagedSurface=NULL;_stagedGPU=nil;}
 }
 - (A5MaliRestrictedDevice *)device { return _sharedDevice; }
 - (NSUInteger)length { return _sharedLength; }
