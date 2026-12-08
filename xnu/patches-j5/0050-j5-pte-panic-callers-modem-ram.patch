@@ -1,0 +1,69 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 00568d3..37c06dd 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -619,8 +619,15 @@ write_pte_fast(pt_entry_t *ptep, pt_entry_t pte)
+ 	__unreachable_ok_push
+ 	if (TEST_PAGE_RATIO_4) {
+ 		if (((uintptr_t)ptep) & 0x1f) {
+-			panic("%s: PTE write is unaligned, ptep=%p, pte=%p",
+-			    __func__, ptep, (void*)pte);
++			/* j5y17lte: name the callers (1408 MiB layout investigation). */
++			uintptr_t lr[8] = {0};
++			uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
++			for (unsigned i = 0; i < 8 && fp && ((uintptr_t)fp >> 48) == 0xffff; i++) {
++				lr[i] = fp[1];
++				fp = (uintptr_t *)fp[0];
++			}
++			panic("%s: PTE write is unaligned, ptep=%p, pte=%p lr %lx %lx %lx %lx %lx %lx %lx %lx",
++			    __func__, ptep, (void*)pte, lr[0], lr[1], lr[2], lr[3], lr[4], lr[5], lr[6], lr[7]);
+ 		}
+ 
+ 		if ((pte & ~ARM_PTE_COMPRESSED_MASK) == ARM_PTE_EMPTY) {
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 0fc5669..b898ebf 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -376,15 +376,31 @@ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SI
+ static const struct { uint64_t start, end; } j5_ram_holes[] = {
+ 	{ 0x7e400000ULL, 0x80000000ULL },
+ 	{ 0xae600000ULL, 0xaea00000ULL },
+-	{ 0xafffc000ULL, 0xb7800000ULL }, /* dram_init (0xaffff000) rounded down to a 16 KiB VM page */
++	{ 0xafffc000ULL, 0xb0000000ULL }, /* dram_init (0xaffff000) rounded down to a 16 KiB VM page */
++	{ 0xb0000000ULL, 0xb7800000ULL }, /* modem_if: usable with j5modemram=1 (no CP running) */
+ 	{ 0xb7c00000ULL, 0xb8000000ULL },
+ };
++#define J5_MODEM_HOLE 3
++static int j5_modem_ram = -1;
++static bool
++j5_hole_active(size_t i)
++{
++	if (i != J5_MODEM_HOLE) {
++		return true;
++	}
++	if (j5_modem_ram < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("j5modemram", &v, sizeof(v));
++		j5_modem_ram = v == 1;
++	}
++	return !j5_modem_ram;
++}
+ bool j5_pa_in_ram_hole(uint64_t pa);
+ bool
+ j5_pa_in_ram_hole(uint64_t pa)
+ {
+ 	for (size_t i = 0; i < sizeof(j5_ram_holes) / sizeof(j5_ram_holes[0]); i++) {
+-		if (pa >= j5_ram_holes[i].start && pa < j5_ram_holes[i].end) {
++		if (j5_hole_active(i) && pa >= j5_ram_holes[i].start && pa < j5_ram_holes[i].end) {
+ 			return true;
+ 		}
+ 	}
+@@ -1548,7 +1564,7 @@ j5_physmap_slide_range(ptov_table_entry *temp_ptov_table, pmap_paddr_t start, pm
+ {
+ 	pmap_paddr_t cur = start;
+ 	for (size_t i = 0; i < sizeof(j5_ram_holes) / sizeof(j5_ram_holes[0]); i++) {
+-		if (j5_ram_holes[i].end <= cur || j5_ram_holes[i].start >= end) {
++		if (!j5_hole_active(i) || j5_ram_holes[i].end <= cur || j5_ram_holes[i].start >= end) {
+ 			continue;
+ 		}
+ 		if (j5_ram_holes[i].start > cur) {
