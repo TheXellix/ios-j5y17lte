@@ -12,7 +12,7 @@ static int supported(A5MaliClient*c,unsigned selector){
  return c&&c->call&&(c->gpuCommandsSupported&A5NativeCapability)&&
   (c->supportedOperations&(1u<<(selector-1)));
 }
-static int valid_handle(uint64_t h){uint32_t slot=(uint32_t)h;return(h>>32)&&slot>=0x101&&slot<0x105;}
+static int valid_handle(uint64_t h){uint32_t slot=(uint32_t)h;return(h>>32)&&slot>=0x101&&slot<0x108;} /* 7 kernel buffer slots (xnu j5 0053) */
 static int valid_header(A5MaliHeader h,size_t actual,size_t expected){
  return actual==expected&&h.version==1&&h.size==expected&&!h.reserved0&&!h.reserved1;
 }

@@ -354,7 +354,7 @@ MTLSizeAndAlign A5MaliBGRA8TextureSizeAndAlign(MTLTextureDescriptor *d)
         CreateReply r={0};size_t size=sizeof(r);
         status=call(_privateDevice,CreateBuffer,&q,sizeof(q),&r,&size);
         uint32_t low=(uint32_t)r.handle;
-        if(!status&&(!validHeader(r.h,sizeof(r),size)||!(r.handle>>32)||low<0x101||low>=0x105||r.bytes!=q.bytes||r.usage!=q.usage)){
+        if(!status&&(!validHeader(r.h,sizeof(r),size)||!(r.handle>>32)||low<0x101||low>=0x101+A5MaliPrivateBufferSlots||r.bytes!=q.bytes||r.usage!=q.usage)){
             if(r.handle){ReleaseRequest release={wireHeader(sizeof(release)),r.handle};
                 call(_privateDevice,ReleaseBuffer,&release,sizeof(release),NULL,NULL);}
             status=kIOReturnBadArgument;

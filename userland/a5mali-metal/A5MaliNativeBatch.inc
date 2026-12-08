@@ -33,6 +33,7 @@ typedef struct {
   * Cleared whenever an arena is reset or released. */
  A5NativeUploadMemo memo[A5NativeMemoMax];unsigned memoCount;
  unsigned memoHits,memoHashHits,memoPending,memoRetries,session;
+ unsigned arenaCur; /* arena being filled (rotation) */
  /* j5y17lte: every span the kernel reported in the current mapping epoch.
   * A span changes only with a remap, which changes the epoch, so a query
   * whose tokens are all known needs no kernel call (that call would wait
@@ -60,7 +61,7 @@ void A5MaliSetNativeDrawLabel(const char *label){
 }
 /* Retain at most four 1MiB idle arenas. Large transient allocations are
  * released normally; only real terminal work can enter this pool. */
-typedef struct { A5NativeUploadArena arenas[4]; A5NativeUploadMemo memo[A5NativeMemoMax]; unsigned memoCount; } A5NativeUploadPool;
+typedef struct { A5NativeUploadArena arenas[4]; A5NativeUploadMemo memo[A5NativeMemoMax]; unsigned memoCount,arenaCur; } A5NativeUploadPool;
 static void a5NativeArenaQuarantine(A5NativeBatchSession*,uint64_t);
 static kern_return_t a5NativeReleasePooled(A5MaliClient*c,A5NativeUploadArena*a){
  struct {A5MaliHeader header;uint64_t handle;} request={{1,sizeof(request),0,0},a->handle};
@@ -316,7 +317,7 @@ kern_return_t A5MaliBeginNativeBatch(A5MaliClient*c){
  if(!s->packet){free(s->compact);free(s);return kIOReturnNoMemory;}
  if(c->nativeUploadPool){
   A5NativeUploadPool*p=c->nativeUploadPool;memcpy(s->arenas,p->arenas,sizeof(s->arenas));
-  memcpy(s->memo,p->memo,sizeof(s->memo));s->memoCount=p->memoCount;
+  memcpy(s->memo,p->memo,sizeof(s->memo));s->memoCount=p->memoCount;s->arenaCur=p->arenaCur;
   for(unsigned i=0;i<4;i++)if(s->arenas[i].handle)++s->arenaReuses;
   free(p);c->nativeUploadPool=NULL;
  }
@@ -457,6 +458,30 @@ void A5MaliNativeUploadRemember(A5MaliClient*c,const void*key,uint32_t length,ui
  }
  s->memo[i]=(A5NativeUploadMemo){key,hash,full,handle,length,offset,s->session,0};
 }
+/* Make arena a hold n bytes: replace a too small arena with a new kernel BO
+ * (4 MiB minimum, power of two). keep: arenas [0,keep) are never evicted
+ * for room (they back the draw being staged). */
+static kern_return_t a5NativeArenaEnsure(A5NativeBatchSession*s,A5NativeUploadArena*a,uint32_t n,unsigned keep){
+ if(n<=a->capacity)return KERN_SUCCESS;
+ kern_return_t kr=a5NativeArenaRelease(s,a);if(kr)return s->error=kr;
+ free(a->bytes);memset(a,0,sizeof(*a));
+ uint32_t capacity=0x400000;while(capacity<n)capacity*=2; /* j5y17lte: 4 MiB minimum, fewer resets */
+ a->bytes=calloc(1,capacity);if(!a->bytes)return s->error=kIOReturnNoMemory;
+ struct {A5MaliHeader header;uint32_t bytes,usage;} request={{1,sizeof(request),0,0},capacity,A5MaliRead|A5MaliWrite};
+ struct {A5MaliHeader header;uint64_t handle;uint32_t bytes,usage;} reply={0};size_t size=sizeof(reply);
+ kr=s->call(s->context,8,&request,sizeof(request),&reply,&size);
+ for(unsigned retry=0;kr==kIOReturnNoResources && retry<4-keep;retry++){
+  kern_return_t evicted=a5NativeArenaEvict(s,keep);if(evicted)break;
+  size=sizeof(reply);memset(&reply,0,sizeof(reply));
+  kr=s->call(s->context,8,&request,sizeof(request),&reply,&size);
+ }
+ if(kr)return s->error=kr;
+ uint32_t slot=(uint32_t)reply.handle;
+ if((reply.handle>>32)&&slot>=0x101&&slot<0x108)a->handle=reply.handle; /* 7 slots (xnu 0053) */
+ if(size!=sizeof(reply)||reply.header.version!=1||reply.header.size!=sizeof(reply)||reply.header.reserved0||reply.header.reserved1||!a->handle||reply.bytes!=capacity||reply.usage!=request.usage)return s->error=kIOReturnIOError;
+ a->capacity=capacity;s->queryValid=0;++s->arenaCreates;
+ return KERN_SUCCESS;
+}
 kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
  const A5MaliNativeUploadPart*parts,uint64_t*handles,uint32_t*offsets){
  A5NativeBatchSession*s=nativeBatch;
@@ -464,6 +489,32 @@ kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
  if(s->error)return s->error;
  if(s->awaitingUploadSubmit)return kIOReturnBusy;
  if(!count||count>4||!parts||!handles||!offsets)return kIOReturnBadArgument;
+/* j5y17lte: a single upload per draw (the usual case) rotates through the
+ * four arenas: when the current one is full the next one is reset alone and
+ * only its memo entries are dropped, so textures staged in the other three
+ * stay reusable across commits (bAO: the shared reset re-copied 30-60 MB/s).
+ * A5J5_NO_ARENA_ROTATION=1 restores the reset-all behaviour. */
+ static int rotateOff=-1;if(rotateOff<0)rotateOff=getenv("A5J5_NO_ARENA_ROTATION")!=NULL;
+ if(count==1&&!rotateOff){
+  if(!parts[0].bytes||!parts[0].length||parts[0].length>A5NativeBufferMax)return kIOReturnBadArgument;
+  uint32_t n=(parts[0].length+63u)&~63u;
+  unsigned idx=s->arenaCur&3u;
+  A5NativeUploadArena*a=&s->arenas[idx];
+  if(!a->capacity||n>a->capacity-a->used){
+   if(a->capacity&&a->used){idx=(idx+1)&3u;a=&s->arenas[idx];}
+   /* A memo hit of this draw may point into the arena being reset. */
+   if(s->memoPending){s->memoPending=0;++s->memoRetries;a5j5MemoInvalidated=1;return kIOReturnAborted;}
+   kern_return_t kr=a5NativeBatchFlush();if(kr)return kr;
+   if(a->handle)for(unsigned m=0;m<s->memoCount;m++)if(s->memo[m].handle==a->handle)s->memo[m].length=0;
+   a->used=a->uploaded=0;++s->arenaResets;s->arenaCur=idx;
+   kr=a5NativeArenaEnsure(s,a,n,0);if(kr)return kr;
+  }
+  handles[0]=a->handle;offsets[0]=a->used;
+  memcpy(a->bytes+a->used,parts[0].bytes,parts[0].length);
+  memset(a->bytes+a->used+parts[0].length,0,n-parts[0].length);
+  a->used+=n;s->stagedBytes+=parts[0].length;
+  s->awaitingUploadSubmit=1;return KERN_SUCCESS;
+ }
  bool reset=false,resize=false;
  for(unsigned i=0;i<count;i++){
   if(!parts[i].bytes||!parts[i].length||parts[i].length>A5NativeBufferMax)return kIOReturnBadArgument;
@@ -481,25 +532,7 @@ kern_return_t A5MaliStageNativeUploads(A5MaliClient*c,unsigned count,
  }
  for(unsigned i=0;i<count;i++){
   A5NativeUploadArena*a=&s->arenas[i];uint32_t n=(parts[i].length+63u)&~63u;
-  if(n>a->capacity){
-   kern_return_t kr=a5NativeArenaRelease(s,a);if(kr)return s->error=kr;
-   free(a->bytes);memset(a,0,sizeof(*a));
-   uint32_t capacity=0x400000;while(capacity<n)capacity*=2; /* j5y17lte: 4 MiB minimum, fewer resets */
-   a->bytes=calloc(1,capacity);if(!a->bytes)return s->error=kIOReturnNoMemory;
-   struct {A5MaliHeader header;uint32_t bytes,usage;} request={{1,sizeof(request),0,0},capacity,A5MaliRead|A5MaliWrite};
-   struct {A5MaliHeader header;uint64_t handle;uint32_t bytes,usage;} reply={0};size_t size=sizeof(reply);
-   kr=s->call(s->context,8,&request,sizeof(request),&reply,&size);
-   for(unsigned retry=0;kr==kIOReturnNoResources && retry<4-count;retry++){
-    kern_return_t evicted=a5NativeArenaEvict(s,count);if(evicted)break;
-    size=sizeof(reply);memset(&reply,0,sizeof(reply));
-    kr=s->call(s->context,8,&request,sizeof(request),&reply,&size);
-   }
-   if(kr)return s->error=kr;
-   uint32_t slot=(uint32_t)reply.handle;
-   if((reply.handle>>32)&&slot>=0x101&&slot<0x105)a->handle=reply.handle;
-   if(size!=sizeof(reply)||reply.header.version!=1||reply.header.size!=sizeof(reply)||reply.header.reserved0||reply.header.reserved1||!a->handle||reply.bytes!=capacity||reply.usage!=request.usage)return s->error=kIOReturnIOError;
-   a->capacity=capacity;s->queryValid=0;++s->arenaCreates;
-  }
+  {kern_return_t kr=a5NativeArenaEnsure(s,a,n,count);if(kr)return kr;}
   handles[i]=a->handle;offsets[i]=a->used;
   memcpy(a->bytes+a->used,parts[i].bytes,parts[i].length);
   memset(a->bytes+a->used+parts[i].length,0,n-parts[i].length);
@@ -538,7 +571,7 @@ kern_return_t A5MaliEndNativeBatch(A5MaliClient*c,int commit,A5MaliFence*f){
     s->memo[m].hash&&s->memo[m].full&&s->memo[m].length&&s->memo[m].offset+s->memo[m].length<=pool->arenas[i].used)ok=1;
    if(ok)pool->memo[pool->memoCount++]=s->memo[m];
   }
-  c->nativeUploadPool=pool;
+  pool->arenaCur=s->arenaCur;c->nativeUploadPool=pool;
  }
  else if(pool){
   /* A failed release of another arena poisons reuse for this connection. */

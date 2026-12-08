@@ -1,0 +1,77 @@
+diff --git a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+index 0f55710..1eceba7 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
++++ b/iokit/Kernel/arm/A5XELTEGPUAS1.cpp
+@@ -35,7 +35,9 @@ enum {
+     kAS1Slots = kA5G3DAS1SurfaceSlots, /* j5y17lte: 8 large + 16 small */
+     kAS1LargeSlots = kA5G3DAS1LargeSlots,
+     kAS1SmallSlots = kAS1Slots - kAS1LargeSlots,
+-    kAS1BufferSlots = 4,
++    /* j5y17lte: 7 x 8 MiB buffer windows (was 4): more room for the provider's
++     * upload arenas (texture snapshot cache) next to private BOs. */
++    kAS1BufferSlots = 7,
+     kAS1PagesPerSlot = 8192,
+     kAS1TablesPerSlot = 16,
+     kAS1SurfaceTablePages = 3 + kAS1LargeSlots * kAS1TablesPerSlot,
+@@ -46,7 +48,7 @@ enum {
+     kAS1SmallWindow = 0x400000,
+     kAS1SmallTablesPerSlot = kAS1SmallWindow / (512 * 4096),
+     kAS1SmallBase = 0x1C000000,
+-    kAS1SmallTablePage = kAS1BufferTablePage + 16,
++    kAS1SmallTablePage = kAS1BufferTablePage + kAS1BufferSlots * 4,
+     kAS1TablePages = kAS1SmallTablePage + kAS1SmallSlots * kAS1SmallTablesPerSlot,
+     kAS1TableBytes = kAS1TablePages * kAS1Page,
+     kAS1Base = 0x08000000, /* j5y17lte: 8 x 32 MiB windows end at the job VA */
+@@ -96,7 +98,7 @@ a5g3d_as1_memattr(void)
+     }
+     return cached;
+ }
+-static_assert(kAS1TableBytes == (3 + kAS1LargeSlots * 16 + 1 + 16 + kAS1SmallSlots * 2) * 4096 &&
++static_assert(kAS1TableBytes == (3 + kAS1LargeSlots * 16 + 1 + kAS1BufferSlots * 4 + kAS1SmallSlots * 2) * 4096 &&
+     kAS1LargeSlots * kAS1Window == kAS1JobVA - kAS1Base &&
+     kAS1BufferBase + kAS1BufferSlots * kAS1BufferWindow <= kAS1SmallBase &&
+     kAS1SmallBase + kAS1SmallSlots * kAS1SmallWindow - kAS1LockBase <= (1u << (kAS1LockWidth + 1)) &&
+@@ -111,7 +113,7 @@ static_assert(kAS1TableBytes == (3 + kAS1LargeSlots * 16 + 1 + 16 + kAS1SmallSlo
+         (1u << (kAS1LockWidth + 1)) &&
+     (kAS1LockBase & ((1u << (kAS1LockWidth + 1)) - 1)) == 0 &&
+     ((kAS1Base >> 21) + kAS1LargeSlots * kAS1TablesPerSlot) == (kAS1JobVA >> 21),
+-    "AS1 bounds: eight 32MiB surfaces, private jobs, four 8MiB buffers");
++    "AS1 bounds: eight 32MiB surfaces, private jobs, seven 8MiB buffers");
+ 
+ 
+ /* j5y17lte: per-slot window geometry (large 0..7, small 8..23). */
+@@ -321,7 +323,7 @@ a5g3d_as1_tables_init(A5G3DAS1Context *ctx)
+     static_assert(kAS1JobWindow <= 512 * kAS1Page, "AS1 job L3 bounds");
+     for (uint32_t page = 0; page < kAS1JobWindow / kAS1Page; ++page)
+         jobsL3[page] = (jobPhysical + page * kAS1Page) | kAS1PageDescriptor;
+-    for (uint32_t table = 0; table < 16; ++table)
++    for (uint32_t table = 0; table < kAS1BufferSlots * 4; ++table)
+         l2[(kAS1BufferBase >> 21) + table] =
+             (physical + (kAS1BufferTablePage + table) * kAS1Page) | 3u;
+     return ctx->tables->performOperation(kIOMemoryIncoherentIOStore,
+diff --git a/iokit/Kernel/arm/A5XELTEGPUUserClient.h b/iokit/Kernel/arm/A5XELTEGPUUserClient.h
+index ee5d2ef..4bcfc6c 100644
+--- a/iokit/Kernel/arm/A5XELTEGPUUserClient.h
++++ b/iokit/Kernel/arm/A5XELTEGPUUserClient.h
+@@ -32,7 +32,7 @@ enum {
+     kA5GPUClientReadBuffer = 15,
+     kA5GPUClientCompilerComplete = 16,
+     kA5GPUClientCompilerConnectionType = 1,
+-    kA5GPUClientBufferSlots = 4,
++    kA5GPUClientBufferSlots = 7, /* j5y17lte: matches the 7 AS1 buffer windows */
+     kA5GPUClientBufferHandleBase = 0x101,
+     kA5GPUClientBufferMaxBytes = 0x800000,
+     kA5GPUClientBatchMax = 8,
+diff --git a/iokit/Kernel/arm/A5XELTENativeQueue.inc b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+index 8faa959..bf435cc 100644
+--- a/iokit/Kernel/arm/A5XELTENativeQueue.inc
++++ b/iokit/Kernel/arm/A5XELTENativeQueue.inc
+@@ -128,7 +128,7 @@ static A5G3DAS1SubmitStatus a5g3d_as1_submit_native_locked(A5G3DAS1Context *ctx,
+     int chain=A5NativeCheckJobChain(input,r.jobBytes,kAS1JobVA+ctx->jobBase,
+         r.vertexOffset,r.tilerOffset,r.fragmentOffset,clear);
+     if (!ctx || !input || !out || !a5g3d_as1_native_available() || !profile ||
+-        ((reads|writes)&~((1u<<kAS1Slots)-1u)) || (buffers&~15u) || !writes || chain<0 ||
++        ((reads|writes)&~((1u<<kAS1Slots)-1u)) || (buffers&~((1u<<kAS1BufferSlots)-1u)) || !writes || chain<0 ||
+         (clear && mode!=kAS1NativeFull)) return kAS1SubmitInvalid;
+     if (gAS1Owner!=ctx || ctx->poisoned || !ctx->installed) {
+         return kAS1SubmitInvalid;

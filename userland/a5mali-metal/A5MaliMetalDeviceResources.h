@@ -7,7 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 enum { A5MaliMaxNoCopyLength = 0x2000000, /* j5y17lte: large CA images, staged through an IOSurface */
        A5MaliMaxPrivateBufferLength = 0x800000,
-       A5MaliPrivateBufferSlots = 4, A5MaliBufferPageSize = 4096 };
+       A5MaliPrivateBufferSlots = 7, /* xnu j5 0053: 7 AS1 buffer windows */ A5MaliBufferPageSize = 4096 };
 
 /* Kernel0155 allocates pinned private buffers, not user-mappable shared
  * memory. These objects do not imply general shader buffer binding support. */
