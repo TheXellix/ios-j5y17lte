@@ -107,9 +107,20 @@ jobs:
             ${{ runner.temp }}/m2v-profile.json
           key: ios-toolchain-v3-${{ runner.arch }}-${{ hashFiles('userland/a5xelte-air-translation/ios/build_*.py', 'userland/a5xelte-air-translation/ios/*.patch', 'userland/a5xelte-air-translation/spirv_pair_midgard.c', 'userland/a5xelte-air-translation/families/misc_backend.c', 'userland/a5xelte-air-translation/families/misc_*.h', 'userland/a5xelte-air-translation/generic/*.h') }}
 
+      - name: Restore host Mesa template
+        id: hostmesa
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hostmesa
+          key: hostmesa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/a5xelte-gpu/gen-t720-copy-shader.c', '.github/workflows/metal-ios.yml') }}
+
       - name: Host Mesa template for the runtime encoders
         run: |
           set -eux
+          if [ "${{ steps.hostmesa.outputs.cache-hit }}" = true ] && [ -d "$RUNNER_TEMP/hostmesa/mesa-26.2.4/build-host" ]; then
+            echo "HOST_MESA=$RUNNER_TEMP/hostmesa/mesa-26.2.4/build-host" >> "$GITHUB_ENV"
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/hostmesa"
           tar -xf "$RUNNER_TEMP/mesa-26.2.4.tar.xz" -C "$RUNNER_TEMP/hostmesa"
           M="$RUNNER_TEMP/hostmesa/mesa-26.2.4"
@@ -140,6 +151,13 @@ jobs:
             -Dllvm=disabled -Dgbm=disabled -Dtools=panfrost -Dzstd=disabled)
           ninja -C "$M/build-host" src/panfrost/a5_t720_copy_shader
           echo "HOST_MESA=$M/build-host" >> "$GITHUB_ENV"
+
+      - name: Save host Mesa template
+        if: steps.hostmesa.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hostmesa
+          key: hostmesa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/a5xelte-gpu/gen-t720-copy-shader.c', '.github/workflows/metal-ios.yml') }}
 
       - name: A5MaliMetal provider bundle (T830 runtime encoders)
         run: |
